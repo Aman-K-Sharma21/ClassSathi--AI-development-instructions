@@ -1,0 +1,1053 @@
+# ClassSathi REST API Contract
+
+**Status:** the Phase 1 application health endpoint is implemented; remaining
+endpoints are the proposed frontend/backend contract. **Base path:** `/api/v1`.
+**Transport:** HTTPS in deployment. JSON uses UTF-8. Upload requests use
+`multipart/form-data`.
+
+## 1. Contract-wide rules
+
+### Identifiers, dates, and pagination
+
+- IDs are UUID strings.
+- Instants are ISO-8601 UTC strings ending in `Z`. Date-only values use
+  `YYYY-MM-DD`; plan dates are interpreted in the authenticated user's IANA
+  timezone, while timestamps remain UTC.
+- Request and response property names use `snake_case`.
+- Collection endpoints accept `limit` (default 20, min 1, max 100) and
+  `offset` (default 0, min 0). List responses use:
+
+```json
+{"data": {"items": [], "pagination": {"limit": 20, "offset": 0, "total": 0}}}
+```
+
+- Query filters are documented per endpoint. Unknown request fields should be
+  rejected for security-sensitive inputs; clients must not rely on ignored
+  fields. Unless an operation lists query parameters, it has none; path IDs are
+  UUIDs as shown in the URL.
+
+### Authentication and ownership
+
+- Public endpoints: health, register, and login.
+- Refresh and logout use the refresh cookie plus CSRF header, not a bearer
+  access token. All other private-resource endpoints require
+  `Authorization: Bearer <access_token>`.
+- Access JWT lifetime is 15 minutes (documented MVP default, to be confirmed in
+  deployment configuration). The token is
+  returned in JSON as `access_token`; the frontend should keep it in memory.
+- Login/register/refresh set an opaque rotating refresh cookie named
+  `classsathi_refresh` (`HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth`;
+  `Max-Age=2592000`, 30-day absolute expiry). They also set a random readable
+  `classsathi_csrf` cookie (`Secure; SameSite=Lax; Path=/`). Refresh and logout
+  send `X-CSRF-Token` matching that CSRF cookie. Local HTTP may disable
+  `Secure` only in development configuration.
+- The frontend stores access JWTs only in memory, never persistent
+  `localStorage`. For login/register/refresh/logout, send browser credentials
+  (`credentials: "include"`); send the access JWT as a bearer token on private
+  resource requests. Refresh rotates and invalidates the previous credential;
+  logout revokes the active refresh session.
+- Configure CORS with an explicit origin allowlist and credentials only for
+  those origins; never combine credentialed CORS with wildcard origins.
+  Cross-site hosting uses `SameSite=None; Secure` plus the same CSRF check.
+  Permit only required methods/headers (including `Authorization`,
+  `Content-Type`, `X-CSRF-Token`, and `Idempotency-Key`). Production
+  origins/domain are environment configuration and are not yet set.
+- Every private resource is checked against the authenticated user and its
+  parent ownership chain. Unknown and not-owned IDs both return `404`.
+
+### Success and error envelope
+
+Successful object responses have a top-level `data` property, except
+`204 No Content`. Long-running work returns `202 Accepted` and a current state
+resource. Common error form:
+
+```json
+{
+  "error": {
+    "code": "validation_error",
+    "message": "Request validation failed.",
+    "details": [
+      {"field": "email", "message": "A valid email is required.", "type": "value_error"}
+    ],
+    "request_id": "req_01J..."
+  }
+}
+```
+
+`details` is an array and may be empty. It never includes stack traces,
+passwords, tokens, file contents, prompts, or provider credentials. Common
+codes: `validation_error` (422), `authentication_required` (401),
+`invalid_token` (401), `forbidden` (403 when existence is not sensitive),
+`not_found` (404), `conflict` (409), `rate_limited` (429),
+`payload_too_large` (413), `unsupported_media_type` (415),
+`provider_invalid_response` (502), `provider_unavailable` (503), and
+`internal_error` (500). Resource-specific
+errors are listed with operations below. All errors include `request_id`.
+AI/STT operations are subject to configured per-user/global quotas and
+rate-limits before provider calls. `429 rate_limited` or `429 quota_exceeded`
+includes `Retry-After` when a retry window applies. Usage is recorded without
+storing prompt/transcript content. Do not automatically retry provider calls
+without an operation-specific safe retry rule.
+
+### Health
+
+#### `GET /api/v1/health`
+
+- **Purpose/auth:** report application-process health and configured service
+  identity; public. This does not check database or AI-provider availability.
+- **Path/query/body:** none.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"status": "ok", "service": "ClassSathi API", "environment": "development"}}
+```
+
+- **Errors/statuses:** `500 internal_error` only for an unhandled server fault.
+
+Potential deployment-level probes named `/health/live` and `/health/ready` may
+be added in the future for infrastructure orchestration. They are not current
+frontend API endpoints and are not implemented by the MVP API.
+
+## 2. Authentication
+
+#### `POST /api/v1/auth/register`
+
+- **Purpose/auth:** create account and initial session; public.
+- **Path/query:** none.
+- **Request JSON:**
+
+```json
+{"email": "sam@example.edu", "password": "StrongPassphrase1!", "display_name": "Sam", "timezone": "Asia/Kolkata"}
+```
+
+`timezone` is an optional IANA timezone; if omitted, the account defaults to
+`UTC`.
+
+- **201 response** (also sets refresh and CSRF cookies):
+
+```json
+{"data": {"user": {"id": "8b6c1cab-5f8e-4ab8-9d26-e659507c82c2", "email": "sam@example.edu", "display_name": "Sam", "timezone": "Asia/Kolkata"}, "access_token": "eyJ...", "token_type": "bearer", "expires_in": 900}}
+```
+
+- **Errors/statuses:** `409 email_already_registered`; `422 validation_error`;
+  `429 rate_limited`; `500 internal_error`.
+
+#### `POST /api/v1/auth/login`
+
+- **Purpose/auth:** verify credentials and establish a session; public.
+- **Path/query:** none.
+- **Request JSON:**
+
+```json
+{"email": "sam@example.edu", "password": "StrongPassphrase1!"}
+```
+
+- **200 response** (sets refresh and CSRF cookies; same shape as register):
+
+```json
+{"data": {"user": {"id": "8b6c1cab-5f8e-4ab8-9d26-e659507c82c2", "email": "sam@example.edu", "display_name": "Sam", "timezone": "Asia/Kolkata"}, "access_token": "eyJ...", "token_type": "bearer", "expires_in": 900}}
+```
+
+- **Errors/statuses:** `401 invalid_credentials` (same message for unknown
+  email/wrong password); `422 validation_error`; `429 rate_limited`;
+  `500 internal_error`.
+
+#### `POST /api/v1/auth/refresh`
+
+- **Purpose/auth:** rotate refresh session and issue a new access token; no
+  bearer required, valid refresh cookie and CSRF header required.
+- **Path/query/body:** none.
+- **Request JSON:** none. Send cookies and `X-CSRF-Token: <csrf-cookie-value>`.
+- **200 response** (rotates refresh/CSRF cookies):
+
+```json
+{"data": {"access_token": "eyJ...", "token_type": "bearer", "expires_in": 900}}
+```
+
+- **Errors/statuses:** `401 invalid_refresh_session`; `403 csrf_failed`;
+  `429 rate_limited`; `500 internal_error`.
+
+#### `POST /api/v1/auth/logout`
+
+- **Purpose/auth:** revoke the presented refresh session and clear cookies;
+  refresh cookie and valid CSRF header required; bearer token is not required.
+- **Path/query/body:** none.
+- **Request JSON:** none.
+- **204 response:** no body; clears refresh and CSRF cookies.
+- **Errors/statuses:** `401 authentication_required` or
+  `invalid_refresh_session`; `403 csrf_failed`; `500 internal_error`.
+
+## 3. Users
+
+#### `GET /api/v1/users/me`
+
+- **Purpose/auth:** read the authenticated user's profile; bearer required.
+- **Path/query/body:** none.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"id": "8b6c1cab-5f8e-4ab8-9d26-e659507c82c2", "email": "sam@example.edu", "display_name": "Sam", "timezone": "Asia/Kolkata", "created_at": "2026-12-24T10:00:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`/`invalid_token`;
+  `404 user_not_found`; `500 internal_error`.
+
+#### `PATCH /api/v1/users/me`
+
+- **Purpose/auth:** update editable profile fields; bearer required.
+- **Path/query:** none.
+- **Request JSON:**
+
+```json
+{"display_name": "Sam K.", "timezone": "Asia/Kolkata"}
+```
+
+- **200 response:**
+
+```json
+{"data": {"id": "8b6c1cab-5f8e-4ab8-9d26-e659507c82c2", "email": "sam@example.edu", "display_name": "Sam K.", "timezone": "Asia/Kolkata", "created_at": "2026-12-24T10:00:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `422 validation_error`
+  (including invalid IANA timezone); `500 internal_error`. Email/password
+  changes use separate future flows and are not accepted here.
+
+## 4. Subjects
+
+#### `GET /api/v1/subjects`
+
+- **Purpose/auth:** list only the caller's subjects; bearer required.
+- **Query:** `limit`, `offset`.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"items": [{"id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "name": "Biology", "description": null, "color": null, "created_at": "2026-12-24T10:00:00Z", "updated_at": "2026-12-24T10:00:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `422 validation_error`
+  for pagination; `500 internal_error`.
+
+#### `POST /api/v1/subjects`
+
+- **Purpose/auth:** create a subject owned by caller; bearer required.
+- **Path/query:** none.
+- **Request JSON:**
+
+```json
+{"name": "Biology", "description": "Cell biology", "color": "#2E7D32"}
+```
+
+- **201 response:**
+
+```json
+{"data": {"id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "name": "Biology", "description": "Cell biology", "color": "#2E7D32", "created_at": "2026-12-24T10:00:00Z", "updated_at": "2026-12-24T10:00:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `409 subject_name_conflict`;
+  `422 validation_error`; `500 internal_error`.
+
+#### `GET /api/v1/subjects/{subject_id}`
+
+- **Purpose/auth:** retrieve one owned subject; bearer required.
+- **Path:** `subject_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "name": "Biology", "description": null, "color": null, "created_at": "2026-12-24T10:00:00Z", "updated_at": "2026-12-24T10:00:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `422 validation_error` for malformed UUID; `500 internal_error`.
+
+#### `PATCH /api/v1/subjects/{subject_id}`
+
+- **Purpose/auth:** update subject metadata; bearer required.
+- **Path:** `subject_id` UUID. **Query:** none.
+- **Request JSON:**
+
+```json
+{"name": "Cell Biology", "description": "Updated description", "color": null}
+```
+
+- **200 response:**
+
+```json
+{"data": {"id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "name": "Cell Biology", "description": "Updated description", "color": null, "created_at": "2026-12-24T10:00:00Z", "updated_at": "2026-12-24T10:30:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `409 subject_name_conflict`; `422 validation_error`; `500 internal_error`.
+
+#### `DELETE /api/v1/subjects/{subject_id}`
+
+- **Purpose/auth:** delete owned subject and its dependent study data; bearer
+  required. Audio is retained until this deletion is requested. The operation
+  deletes child audio and derived private data under the lecture-deletion
+  policy.
+- **Path:** `subject_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **204 response:** no body.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `409 deletion_blocked` only if a future retention rule applies;
+  `503 storage_unavailable` if audio cleanup fails (the subject and child
+  database records remain and deletion can be retried); `500 internal_error`.
+
+## 5. Lectures, upload, transcription, and processing
+
+#### `GET /api/v1/subjects/{subject_id}/lectures`
+
+- **Purpose/auth:** list lectures in an owned subject; bearer required.
+- **Path:** `subject_id` UUID. **Query:** `limit`, `offset`.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"items": [{"id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "title": "Cell structure", "description": null, "recorded_at": null, "processing_status": "awaiting_upload", "created_at": "2026-12-24T10:05:00Z", "updated_at": "2026-12-24T10:05:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for
+  unowned subject; `422 validation_error`; `500 internal_error`.
+
+#### `POST /api/v1/subjects/{subject_id}/lectures`
+
+- **Purpose/auth:** create a lecture in an owned subject; bearer required.
+- **Path:** `subject_id` UUID.
+- **Request JSON:**
+
+```json
+{"title": "Cell structure", "description": "Week 1", "recorded_at": "2026-12-23T09:00:00Z"}
+```
+
+- **201 response:**
+
+```json
+{"data": {"id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "title": "Cell structure", "description": "Week 1", "recorded_at": "2026-12-23T09:00:00Z", "processing_status": "awaiting_upload", "created_at": "2026-12-24T10:05:00Z", "updated_at": "2026-12-24T10:05:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `422 validation_error`; `500 internal_error`.
+
+#### `GET /api/v1/lectures/{lecture_id}`
+
+- **Purpose/auth:** retrieve an owned lecture; bearer required.
+- **Path:** `lecture_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "title": "Cell structure", "description": "Week 1", "recorded_at": null, "processing_status": "awaiting_upload", "created_at": "2026-12-24T10:05:00Z", "updated_at": "2026-12-24T10:05:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `422 validation_error`; `500 internal_error`.
+
+#### `PATCH /api/v1/lectures/{lecture_id}`
+
+- **Purpose/auth:** update lecture metadata; bearer required.
+- **Path:** `lecture_id` UUID.
+- **Request JSON:**
+
+```json
+{"title": "Cell structure and function", "description": "Week 1 recording", "recorded_at": null}
+```
+
+- **200 response:**
+
+```json
+{"data": {"id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "title": "Cell structure and function", "description": "Week 1 recording", "recorded_at": null, "processing_status": "awaiting_upload", "created_at": "2026-12-24T10:05:00Z", "updated_at": "2026-12-24T10:30:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `409 lecture_processing` if a field cannot be changed during active processing;
+  `422 validation_error`; `500 internal_error`.
+
+#### `DELETE /api/v1/lectures/{lecture_id}`
+
+- **Purpose/auth:** delete owned lecture and dependent private study assets;
+  bearer required.
+- **Path:** `lecture_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **204 response:** no body.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `503 storage_unavailable` if audio cleanup fails (the lecture and derived
+  records remain); `500 internal_error`.
+
+#### `POST /api/v1/lectures/{lecture_id}/audio`
+
+- **Purpose/auth:** upload/replace audio for owned lecture; bearer required.
+- **Path:** `lecture_id` UUID. **Query:** none.
+- **Request:** multipart form field `file` (one audio file). The server checks
+  the extension against its allowlist and verifies detected actual content
+  type matches it. Maximum size is 100,000,000 bytes (100 MB, decimal). The
+  server also enforces its configurable maximum recording duration. Exact
+  accepted extension/content-type pairs and duration value are deployment
+  settings and must be provided to the frontend before release.
+- **Request JSON:** not used; example multipart metadata:
+  `file=@lecture-01.mp3`.
+- **202 response:**
+
+```json
+{"data": {"lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "processing_status": "queued", "processing_stage": "queued", "processing_attempt": 0, "status_url": "/api/v1/lectures/627b3195-ec09-4c7a-8dcb-899422968b6d/processing"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `409 processing_in_progress`; `413 payload_too_large`;
+  `415 unsupported_media_type`; `422 validation_error`; `429 rate_limited`;
+  `413 audio_duration_limit_exceeded`; `422 extension_content_type_mismatch`;
+  `503 storage_unavailable`; `500 internal_error`.
+
+#### `GET /api/v1/lectures/{lecture_id}/processing`
+
+- **Purpose/auth:** poll current processing state; bearer required.
+- **Path:** `lecture_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "processing_status": "generating_notes", "processing_stage": "generating_notes", "processing_attempt": 1, "processing_updated_at": "2026-12-24T10:10:00Z", "error": null}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `500 internal_error`.
+- A failed job returns the same `200` status resource with
+  `processing_status: "failed"` and `error: {"code": "processing_failed",
+  "message": "Lecture processing failed."}`. The message is safe for display;
+  internal provider details are not returned.
+- `processing_status` is one of `awaiting_upload`, `queued`, `transcribing`,
+  `generating_notes`, `indexing`, `ready`, or `failed`. The frontend polls
+  until `ready` or `failed`; use bounded backoff and do not infer completion
+  from elapsed time.
+
+#### `POST /api/v1/lectures/{lecture_id}/processing/retry`
+
+- **Purpose/auth:** retry an eligible failed processing run; bearer required.
+- **Path:** `lecture_id` UUID.
+- **Request JSON:** `{}`.
+- **202 response:** same shape as audio upload, with `processing_status:
+  "queued"`.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `409 processing_not_retryable` when not failed or retry limit reached;
+  `429 rate_limited`; `500 internal_error`.
+
+#### `GET /api/v1/lectures/{lecture_id}/transcript`
+
+- **Purpose/auth:** retrieve the latest transcript for an owned lecture;
+  bearer required.
+- **Path:** `lecture_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"id": "4fc2157e-50fc-4dcf-aa27-b6b92b15cedd", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "language": "en", "text": "The cell is the basic unit of life.", "segments": [{"start_seconds": 0.0, "end_seconds": 3.2, "text": "The cell is the basic unit of life."}], "created_at": "2026-12-24T10:09:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` if
+  lecture or transcript is unavailable; `409 processing_not_complete`;
+  `500 internal_error`.
+
+## 6. Notes
+
+#### `GET /api/v1/lectures/{lecture_id}/notes`
+
+- **Purpose/auth:** list notes versions for an owned lecture; bearer required.
+- **Path:** `lecture_id` UUID. **Query:** `limit`, `offset`.
+- **Request JSON:** none.
+- **200 response:** pagination object whose items have `id`, `lecture_id`,
+  `summary`, `key_points`, `definitions`, `source_refs`, `created_at`.
+- **Example response:**
+
+```json
+{"data": {"items": [{"id": "a57bb3c2-9cc6-42fb-946e-66ac8139042e", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "summary": "Cells are the basic units of life.", "key_points": ["Cells contain specialized structures."], "definitions": [{"term": "cell", "definition": "The basic unit of life."}], "source_refs": [{"start_seconds": 0.0, "end_seconds": 3.2}], "created_at": "2026-12-24T10:10:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `422 validation_error`; `500 internal_error`.
+
+#### `GET /api/v1/notes/{note_id}`
+
+- **Purpose/auth:** retrieve one owned note; bearer required.
+- **Path:** `note_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"id": "a57bb3c2-9cc6-42fb-946e-66ac8139042e", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "summary": "Cells are the basic units of life.", "key_points": ["Cells contain specialized structures."], "definitions": [{"term": "cell", "definition": "The basic unit of life."}], "source_refs": [{"start_seconds": 0.0, "end_seconds": 3.2}], "created_at": "2026-12-24T10:10:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `500 internal_error`.
+
+#### `POST /api/v1/lectures/{lecture_id}/notes/generate`
+
+- **Purpose/auth:** request notes regeneration from the latest transcript;
+  bearer required.
+- **Path:** `lecture_id` UUID.
+- **Request JSON:**
+
+```json
+{"include_definitions": true}
+```
+
+- **202 response:**
+
+```json
+{"data": {"lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "status": "queued", "status_url": "/api/v1/lectures/627b3195-ec09-4c7a-8dcb-899422968b6d/processing"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `409 transcript_not_ready` or `processing_in_progress`;
+  `422 validation_error`; `429 rate_limited`; `503 provider_unavailable`;
+  `500 internal_error`.
+
+## 7. AI tutor and chat
+
+#### `GET /api/v1/chat/sessions`
+
+- **Purpose/auth:** list caller's chat sessions; bearer required.
+- **Query:** `limit`, `offset`.
+- **Request JSON:** none.
+- **200 response:** paginated `items` with `id`, `subject_id`, `title`,
+  `created_at`, `updated_at`.
+- **Example response:**
+
+```json
+{"data": {"items": [{"id": "a76d120b-0491-4139-8be7-f75d09fb6b49", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "title": "Cell membranes", "created_at": "2026-12-24T10:15:00Z", "updated_at": "2026-12-24T10:15:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `422 validation_error`;
+  `500 internal_error`.
+
+#### `POST /api/v1/chat/sessions`
+
+- **Purpose/auth:** create a chat with explicit owned context; bearer required.
+- **Path/query:** none. `subject_id` is required; one chat session is scoped
+  to exactly one subject in the MVP.
+- **Request JSON:**
+
+```json
+{"subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "title": "Cell membranes"}
+```
+
+- **201 response:**
+
+```json
+{"data": {"id": "a76d120b-0491-4139-8be7-f75d09fb6b49", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "title": "Cell membranes", "created_at": "2026-12-24T10:15:00Z", "updated_at": "2026-12-24T10:15:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for
+  unowned subject; `422 validation_error` if `subject_id` is absent or invalid;
+  `500 internal_error`.
+
+#### `GET /api/v1/chat/sessions/{session_id}`
+
+- **Purpose/auth:** retrieve caller-owned chat metadata; bearer required.
+- **Path:** `session_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"id": "a76d120b-0491-4139-8be7-f75d09fb6b49", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "title": "Cell membranes", "created_at": "2026-12-24T10:15:00Z", "updated_at": "2026-12-24T10:15:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `500 internal_error`.
+
+#### `DELETE /api/v1/chat/sessions/{session_id}`
+
+- **Purpose/auth:** delete caller-owned session and messages; bearer required.
+- **Path:** `session_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **204 response:** no body.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `500 internal_error`.
+
+#### `GET /api/v1/chat/sessions/{session_id}/messages`
+
+- **Purpose/auth:** list messages in caller-owned session; bearer required.
+- **Path:** `session_id` UUID. **Query:** `limit`, `offset`.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"items": [{"id": "f0309e1d-3e59-4839-9b9f-eb125dc0a554", "role": "assistant", "content": "The membrane controls what enters and leaves the cell.", "citations": [{"lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "start_seconds": 30.0, "end_seconds": 42.0}], "created_at": "2026-12-24T10:16:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `422 validation_error`; `500 internal_error`.
+
+#### `POST /api/v1/chat/sessions/{session_id}/messages`
+
+- **Purpose/auth:** ask a grounded tutor question; bearer required.
+- **Path:** `session_id` UUID.
+- **Request JSON:**
+
+```json
+{"content": "What does the cell membrane do?"}
+```
+
+- **200 response:**
+
+```json
+{"data": {"user_message": {"id": "2ab17677-7567-4e31-bdba-6dcaef8002ba", "role": "user", "content": "What does the cell membrane do?", "created_at": "2026-12-24T10:15:30Z"}, "assistant_message": {"id": "f0309e1d-3e59-4839-9b9f-eb125dc0a554", "role": "assistant", "content": "The membrane controls what enters and leaves the cell.", "citations": [{"lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "start_seconds": 30.0, "end_seconds": 42.0}], "created_at": "2026-12-24T10:16:00Z"}, "grounding": "supported"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `422 validation_error`; `429 rate_limited`; `503 provider_unavailable`;
+  `504 provider_timeout`; `500 internal_error`. On provider failure, do not
+  return a fabricated assistant success. Persist/return a failed state only if
+  the eventual implementation explicitly defines one; otherwise return the
+  error and leave retry semantics documented.
+
+## 8. Quizzes and attempts
+
+#### `POST /api/v1/lectures/{lecture_id}/quizzes`
+
+- **Purpose/auth:** generate a quiz from an owned lecture; bearer required.
+- **Path:** `lecture_id` UUID.
+- **Request JSON:**
+
+```json
+{"title": "Cell review", "question_count": 5, "difficulty": "mixed", "question_types": ["multiple_choice"]}
+```
+
+- `question_count` is proposed as 1–20; `difficulty` is `easy`, `medium`,
+  `hard`, or `mixed` (default `mixed`); optional `question_types` defaults to
+  `["multiple_choice"]` and MVP supports only `multiple_choice`. Bounds must
+  be configurable and approved before launch.
+
+- **201 response:** the created quiz and its safe question content:
+
+```json
+{"data": {"id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "title": "Cell review", "questions": [{"id": "9e46f9f8-5147-4861-8aca-07fe9f448d9f", "position": 0, "question_type": "multiple_choice", "prompt": "What surrounds the cell?", "options": ["Cell membrane", "Ribosome"], "explanation": null}]}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `409 source_not_ready`; `422 validation_error` for invalid request input;
+  `429 rate_limited`; `502 provider_invalid_response`; `503 provider_unavailable`;
+  `504 provider_timeout`; `500 internal_error`. Generation has a bounded
+  synchronous timeout in the MVP; it does not create an untracked job.
+
+#### `GET /api/v1/quizzes`
+
+- **Purpose/auth:** list caller-owned quizzes; bearer required.
+- **Query:** optional `lecture_id`, plus `limit`, `offset`.
+- **Request JSON:** none.
+- **200 response:** paginated quiz metadata (`id`, `lecture_id`, `title`,
+  `question_count`, `created_at`); no answer keys.
+- **Example response:**
+
+```json
+{"data": {"items": [{"id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "title": "Cell review", "question_count": 5, "created_at": "2026-12-24T10:20:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for
+  unowned filter lecture; `422 validation_error`; `500 internal_error`.
+
+#### `GET /api/v1/quizzes/{quiz_id}`
+
+- **Purpose/auth:** retrieve a quiz and safe question content; bearer required.
+- **Path:** `quiz_id` UUID.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "title": "Cell review", "questions": [{"id": "9e46f9f8-5147-4861-8aca-07fe9f448d9f", "position": 0, "question_type": "multiple_choice", "prompt": "What surrounds the cell?", "options": ["Cell membrane", "Ribosome"], "explanation": null}]}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `500 internal_error`. `correct_answer` is never included.
+
+#### `DELETE /api/v1/quizzes/{quiz_id}`
+
+- **Purpose/auth:** delete caller-owned quiz and dependent attempts; bearer required.
+- **Path:** `quiz_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **204 response:** no body.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `500 internal_error`.
+
+#### `POST /api/v1/quizzes/{quiz_id}/attempts`
+
+- **Purpose/auth:** start a server-tracked attempt; bearer required.
+- **Path:** `quiz_id` UUID.
+- **Request JSON:** `{}`.
+- **201 response:**
+
+```json
+{"data": {"id": "0cb4496e-dc44-40ed-9b51-88a94dbed72c", "quiz_id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "status": "in_progress", "started_at": "2026-12-24T10:25:00Z", "question_count": 5}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `409 quiz_unavailable`; `500 internal_error`.
+
+#### `GET /api/v1/quizzes/{quiz_id}/attempts`
+
+- **Purpose/auth:** list caller's attempts for an owned quiz; bearer required.
+- **Path:** `quiz_id` UUID. **Query:** `limit`, `offset`.
+- **Request JSON:** none.
+- **200 response:** paginated attempt summaries with `id`, `status`,
+  `score`, `correct_count`, `question_count`, `started_at`, `submitted_at`.
+- **Example response:**
+
+```json
+{"data": {"items": [{"id": "0cb4496e-dc44-40ed-9b51-88a94dbed72c", "status": "submitted", "score": 80.0, "correct_count": 4, "question_count": 5, "started_at": "2026-12-24T10:25:00Z", "submitted_at": "2026-12-24T10:30:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `422 validation_error`; `500 internal_error`.
+
+#### `GET /api/v1/quiz-attempts/{attempt_id}`
+
+- **Purpose/auth:** retrieve caller's attempt and results if submitted; bearer required.
+- **Path:** `attempt_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **200 response:** same attempt summary plus submitted answers and,
+  after submission only, correctness and explanations.
+- **Example response:**
+
+```json
+{"data": {"id": "0cb4496e-dc44-40ed-9b51-88a94dbed72c", "quiz_id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "status": "submitted", "score": 80.0, "correct_count": 4, "question_count": 5, "answers": [{"question_id": "9e46f9f8-5147-4861-8aca-07fe9f448d9f", "answer": "Cell membrane", "is_correct": true, "points_awarded": 1.0}], "submitted_at": "2026-12-24T10:30:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `500 internal_error`.
+
+#### `POST /api/v1/quiz-attempts/{attempt_id}/submit`
+
+- **Purpose/auth:** submit answers and calculate score on server; bearer required.
+- **Path:** `attempt_id` UUID.
+- **Request JSON:**
+
+```json
+{"answers": [{"question_id": "9e46f9f8-5147-4861-8aca-07fe9f448d9f", "answer": "Cell membrane"}]}
+```
+
+- **200 response:**
+
+```json
+{"data": {"id": "0cb4496e-dc44-40ed-9b51-88a94dbed72c", "quiz_id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "status": "submitted", "score": 80.0, "correct_count": 4, "question_count": 5, "answers": [{"question_id": "9e46f9f8-5147-4861-8aca-07fe9f448d9f", "answer": "Cell membrane", "is_correct": true, "points_awarded": 1.0}], "submitted_at": "2026-12-24T10:30:00Z"}}
+```
+
+Repeating an identical submission returns the same result; different
+resubmission returns conflict.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `409 attempt_already_submitted`; `422 validation_error` for unknown,
+  duplicate, missing-required, or malformed answers; `500 internal_error`.
+  Client score/correctness/answer-key fields are rejected.
+
+## 9. Flashcards
+
+#### `POST /api/v1/lectures/{lecture_id}/flashcards/generate`
+
+- **Purpose/auth:** generate cards from owned lecture; bearer required.
+- **Path:** `lecture_id` UUID.
+- **Request JSON:**
+
+```json
+{"count": 10}
+```
+
+- `count` is proposed as 1–20 and must be configurable/approved before launch.
+
+- **201 response:** `data` contains the newly generated cards:
+
+```json
+{"data": {"items": [{"id": "2dd46221-2afc-4612-9f7a-f1e2c32fa98e", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "front": "What is a cell?", "back": "The basic unit of life.", "due_at": "2026-12-24T11:00:00Z", "source_refs": []}]}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `409 source_not_ready`; `422 validation_error` for invalid request input;
+  `429 rate_limited`; `502 provider_invalid_response`; `503 provider_unavailable`;
+  `504 provider_timeout`; `500 internal_error`. Generation is synchronous and
+  bounded in the MVP; it does not create an untracked job.
+
+#### `GET /api/v1/flashcards`
+
+- **Purpose/auth:** list caller's cards; bearer required.
+- **Query:** optional `lecture_id`, `due_before` UTC timestamp, `limit`, `offset`.
+- **Request JSON:** none.
+- **200 response:** paginated card objects with `id`, `lecture_id`, `front`,
+  `back`, `due_at`, `source_refs`.
+- **Example response:**
+
+```json
+{"data": {"items": [{"id": "2dd46221-2afc-4612-9f7a-f1e2c32fa98e", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "front": "What is a cell?", "back": "The basic unit of life.", "due_at": "2026-12-25T10:00:00Z", "source_refs": []}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for
+  unowned lecture filter; `422 validation_error`; `500 internal_error`.
+
+#### `GET /api/v1/flashcards/due`
+
+- **Purpose/auth:** list due cards for the caller; bearer required.
+- **Query:** optional `subject_id`, `limit`, `offset`.
+- **Request JSON:** none.
+- **200 response:** paginated card objects; only cards due at or before current
+  UTC time are returned.
+- **Example response:**
+
+```json
+{"data": {"items": [], "pagination": {"limit": 20, "offset": 0, "total": 0}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for
+  unowned subject filter; `422 validation_error`; `500 internal_error`.
+
+Register this static `/due` route before the `/{flashcard_id}` route so the
+literal path is not parsed as an ID.
+
+#### `GET /api/v1/flashcards/{flashcard_id}`
+
+- **Purpose/auth:** retrieve one caller-owned card; bearer required.
+- **Path:** `flashcard_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"id": "2dd46221-2afc-4612-9f7a-f1e2c32fa98e", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "front": "What is a cell?", "back": "The basic unit of life.", "due_at": "2026-12-25T10:00:00Z", "source_refs": []}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `500 internal_error`.
+
+#### `PATCH /api/v1/flashcards/{flashcard_id}`
+
+- **Purpose/auth:** edit caller-owned card content; bearer required.
+- **Path:** `flashcard_id` UUID.
+- **Request JSON:**
+
+```json
+{"front": "Define a cell.", "back": "The smallest structural and functional unit of life."}
+```
+
+- **200 response:**
+
+```json
+{"data": {"id": "2dd46221-2afc-4612-9f7a-f1e2c32fa98e", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "front": "Define a cell.", "back": "The smallest structural and functional unit of life.", "due_at": "2026-12-25T10:00:00Z", "source_refs": []}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `422 validation_error`; `500 internal_error`.
+
+#### `DELETE /api/v1/flashcards/{flashcard_id}`
+
+- **Purpose/auth:** delete card and its review history; bearer required.
+- **Path:** `flashcard_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **204 response:** no body.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `500 internal_error`.
+
+#### `POST /api/v1/flashcards/{flashcard_id}/reviews`
+
+- **Purpose/auth:** record review and calculate next due date; bearer required.
+- **Path:** `flashcard_id` UUID.
+- **Header:** required UUID `Idempotency-Key`; replaying the same key and body
+  returns the original result, while reusing it with a different body returns
+  `409 idempotency_key_reused`.
+- **Request JSON:**
+
+```json
+{"rating": "good"}
+```
+
+- **201 response:**
+
+```json
+{"data": {"review_id": "70e6f4a8-f0e9-4ee9-88ae-f015cf4881ac", "flashcard_id": "2dd46221-2afc-4612-9f7a-f1e2c32fa98e", "rating": "good", "reviewed_at": "2026-12-24T10:40:00Z", "due_at": "2026-12-26T10:40:00Z", "interval_days": 2}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `409 idempotency_key_reused`; `422 validation_error`; `500 internal_error`.
+
+## 10. Learning progress and revision planner
+
+#### `GET /api/v1/learning/progress`
+
+- **Purpose/auth:** return caller's learning summary; bearer required.
+- **Query:** optional `subject_id`, `from`, `to` (UTC instants, inclusive start,
+  exclusive end).
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"period": {"from": "2026-12-01T00:00:00Z", "to": "2027-01-01T00:00:00Z"}, "quiz_attempts": 4, "average_score": 78.5, "flashcards_reviewed": 23, "lectures_ready": 3, "weak_topics": [{"topic_key": "cell_membrane", "mastery_score": 0.42, "evidence_count": 5}]}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for
+  unowned subject; `422 validation_error`; `500 internal_error`.
+
+#### `GET /api/v1/learning/topics`
+
+- **Purpose/auth:** list topic mastery/weak-topic signals; bearer required.
+- **Query:** optional `subject_id`, `weak_only` (default false),
+  `limit`, `offset`.
+- **Request JSON:** none.
+- **200 response:** pagination of `{topic_key, subject_id, mastery_score,
+  evidence_count, weak_reason, last_assessed_at}`. `mastery_score` and
+  `weak_reason` come from configurable, transparent rules; this API does not
+  claim machine-learning weakness detection.
+- **Example response:**
+
+```json
+{"data": {"items": [{"topic_key": "cell_membrane", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "mastery_score": 0.42, "evidence_count": 5, "weak_reason": "low_recent_quiz_score", "last_assessed_at": "2026-12-24T10:45:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for
+  unowned subject; `422 validation_error`; `500 internal_error`.
+
+#### `GET /api/v1/revision-plans`
+
+- **Purpose/auth:** list caller's plans; bearer required.
+- **Query:** `limit`, `offset`, optional `status` and `subject_id`.
+- **Request JSON:** none.
+- **200 response:** pagination of `{id,title,start_date,end_date,target_date,
+  status,created_at}`.
+- **Example response:**
+
+```json
+{"data": {"items": [{"id": "a10e5531-2776-4cde-9421-fd0c74dcc931", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "title": "Biology review", "start_date": "2026-12-24", "end_date": "2026-12-31", "target_date": null, "status": "active", "created_at": "2026-12-24T10:50:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `422 validation_error`;
+  `500 internal_error`.
+
+#### `POST /api/v1/revision-plans`
+
+- **Purpose/auth:** create a plan and initial schedule from caller's weak topics;
+  bearer required.
+- **Path/query:** none. `subject_id` is optional; when omitted, planning uses
+  all of the caller's subjects.
+- **Request JSON:**
+
+```json
+{"title": "Biology review", "start_date": "2026-12-24", "end_date": "2026-12-31", "target_date": null, "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "available_minutes_per_day": 30}
+```
+
+- **201 response:** `data` contains the plan object and `tasks` array. If
+  `subject_id` was omitted, its response value is `null`:
+
+```json
+{"data": {"id": "a10e5531-2776-4cde-9421-fd0c74dcc931", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "title": "Biology review", "start_date": "2026-12-24", "end_date": "2026-12-31", "target_date": null, "status": "active", "tasks": [{"id": "80475370-0024-47b6-a52b-297410b808a7", "title": "Review cell membrane notes", "task_type": "review_notes", "scheduled_for": "2026-12-24", "status": "pending", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d"}]}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for
+  unowned subject; `409 active_plan_exists` only if that policy is approved;
+  `422 validation_error`; `500 internal_error`.
+
+#### `GET /api/v1/revision-plans/{plan_id}`
+
+- **Purpose/auth:** retrieve owned plan and tasks; bearer required.
+- **Path:** `plan_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"id": "a10e5531-2776-4cde-9421-fd0c74dcc931", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "title": "Biology review", "start_date": "2026-12-24", "end_date": "2026-12-31", "target_date": null, "status": "active", "tasks": [{"id": "80475370-0024-47b6-a52b-297410b808a7", "title": "Review cell membrane notes", "task_type": "review_notes", "scheduled_for": "2026-12-24", "status": "pending", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d"}]}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `500 internal_error`.
+
+#### `PATCH /api/v1/revision-plans/{plan_id}`
+
+- **Purpose/auth:** update plan metadata/status; bearer required.
+- **Path:** `plan_id` UUID.
+- **Request JSON:**
+
+```json
+{"title": "Biology final review", "status": "active"}
+```
+
+- **200 response:**
+
+```json
+{"data": {"id": "a10e5531-2776-4cde-9421-fd0c74dcc931", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "title": "Biology final review", "start_date": "2026-12-24", "end_date": "2026-12-31", "target_date": null, "status": "active", "tasks": [{"id": "80475370-0024-47b6-a52b-297410b808a7", "title": "Review cell membrane notes", "task_type": "review_notes", "scheduled_for": "2026-12-24", "status": "pending", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d"}]}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `409 plan_not_editable`; `422 validation_error`; `500 internal_error`.
+
+#### `PATCH /api/v1/revision-tasks/{task_id}`
+
+- **Purpose/auth:** complete, skip, or reschedule an owned task; bearer required.
+- **Path:** `task_id` UUID.
+- **Request JSON:**
+
+```json
+{"status": "completed", "scheduled_for": "2026-12-24"}
+```
+
+- **200 response:**
+
+```json
+{"data": {"id": "80475370-0024-47b6-a52b-297410b808a7", "revision_plan_id": "a10e5531-2776-4cde-9421-fd0c74dcc931", "title": "Review cell membrane notes", "task_type": "review_notes", "scheduled_for": "2026-12-24", "status": "completed", "completed_at": "2026-12-24T11:00:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `409 plan_not_editable`; `422 validation_error`; `500 internal_error`.
+
+## 11. Analytics
+
+#### `GET /api/v1/analytics/overview`
+
+- **Purpose/auth:** aggregate caller-owned activity for dashboard; bearer required.
+- **Query:** optional `from`, `to` UTC instants (exclusive `to`).
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"period": {"from": "2026-12-01T00:00:00Z", "to": "2027-01-01T00:00:00Z"}, "subjects_count": 3, "lectures_count": 8, "ready_lectures_count": 6, "quiz_attempts": 12, "average_quiz_score": 76.25, "flashcard_reviews": 84, "due_flashcards": 9, "weak_topics_count": 4, "ai_usage": {"input_tokens": 18000, "output_tokens": 3200, "transcription_seconds": 540, "quota_remaining_tokens": 8200, "quota_remaining_transcription_seconds": 900}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `422 validation_error`;
+  `500 internal_error`.
+
+#### `GET /api/v1/analytics/subjects/{subject_id}`
+
+- **Purpose/auth:** aggregate learning activity for one owned subject; bearer required.
+- **Path:** `subject_id` UUID. **Query:** optional `from`, `to`.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "lectures_count": 4, "ready_lectures_count": 3, "quiz_attempts": 6, "average_quiz_score": 72.0, "flashcard_reviews": 42, "topics": [{"topic_key": "cell_membrane", "mastery_score": 0.42, "evidence_count": 5}]}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+  `422 validation_error`; `500 internal_error`.
+
+## 12. Error/status reference and client behavior
+
+| HTTP | Stable code | Client behavior |
+|---|---|---|
+| 400 | `bad_request` | Correct request format; do not retry unchanged. |
+| 401 | `authentication_required`, `invalid_token`, `invalid_credentials`, `invalid_refresh_session` | Attempt refresh once where appropriate; otherwise sign in. |
+| 403 | `forbidden`, `csrf_failed` | Do not retry without permission/CSRF correction. |
+| 404 | `not_found` | Treat resource as unavailable; includes not-owned resources. |
+| 409 | operation-specific conflict | Refresh state or ask user to resolve; do not blindly retry. |
+| 413 | `payload_too_large`, `audio_duration_limit_exceeded` | Ask user to select smaller/shorter audio. |
+| 415 | `unsupported_media_type` | Ask user to choose supported audio type. |
+| 422 | `validation_error` | Display field-level details. |
+| 429 | `rate_limited`, `quota_exceeded` | Respect `Retry-After` if present; back off or show quota reset time. |
+| 502 | `provider_invalid_response` | Do not display malformed model output; report the request ID. |
+| 500 | `internal_error` | Show request ID; retry only idempotent operations. |
+| 503/504 | provider/storage availability error | Show processing state; retry only as documented. |
+
+Error codes are stable API values; messages may become more descriptive.
+`Retry-After` is seconds when applicable. Pagination, auth, and ownership rules
+apply uniformly to every resource, including resources returned by AI workflows.
+
+## 13. Human approval required before release
+
+Confirm minimum password rules, email verification/reset flows, exact cookie
+domain/SameSite/CSRF deployment, CORS origins, accepted upload types and
+maximum duration (the 100 MB size limit and retain-until-lecture-deletion policy
+are approved), rate limits, non-audio/account/provider retention, provider error
+semantics, usage quotas, and whether generated resources are editable. Until
+configured, examples are contract proposals, not evidence that these services
+or limits are live.
