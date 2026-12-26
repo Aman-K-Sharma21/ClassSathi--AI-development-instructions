@@ -106,6 +106,14 @@ class Settings(BaseSettings):
     worker_poll_interval_seconds: int = Field(default=5, ge=1, le=300)
     worker_stale_job_seconds: int = Field(default=900, ge=60, le=86400)
     transcription_user_daily_audio_seconds: int = Field(default=1800, gt=0)
+    ai_provider: Literal["unconfigured", "groq", "mock"] = "unconfigured"
+    ai_model: str = Field(
+        default="llama-3.3-70b-versatile",
+        min_length=1,
+        max_length=128,
+    )
+    ai_timeout_seconds: int = Field(default=60, ge=1, le=600)
+    ai_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     groq_daily_audio_seconds_budget: int = Field(default=0, ge=0)
     cloudflare_daily_neuron_budget: int = Field(default=8000, ge=0, le=10_000)
     transcription_usage_safety_margin_percent: int = Field(default=20, ge=0, le=90)
@@ -250,6 +258,17 @@ class Settings(BaseSettings):
             raise ValueError("must not be blank")
         return normalized
 
+    @field_validator("ai_model")
+    @classmethod
+    def validate_ai_model(cls, value: str) -> str:
+        normalized = value.strip()
+        if (
+            not re.fullmatch(r"[@A-Za-z0-9][@A-Za-z0-9._/-]{0,127}", normalized)
+            or ".." in normalized
+        ):
+            raise ValueError("must be a valid provider model identifier")
+        return normalized
+
     @field_validator("groq_api_key", "cloudflare_api_token", mode="before")
     @classmethod
     def normalize_provider_secret(cls, value: object) -> object:
@@ -312,9 +331,12 @@ class Settings(BaseSettings):
             raise ValueError(
                 "each allowed audio extension requires a matching content type"
             )
-        if self.worker_stale_job_seconds <= self.transcription_timeout_seconds:
+        if (
+            self.worker_stale_job_seconds <= self.transcription_timeout_seconds
+            or self.worker_stale_job_seconds <= self.ai_timeout_seconds
+        ):
             raise ValueError(
-                "stale job timeout must exceed the transcription provider timeout"
+                "stale job timeout must exceed the provider timeouts"
             )
         if self.transcription_primary_provider == self.transcription_backup_provider:
             raise ValueError("primary and backup transcription providers must differ")
@@ -342,6 +364,11 @@ class Settings(BaseSettings):
             and self.environment.casefold() == "production"
         ):
             raise ValueError("the mock transcription provider is development-only")
+        if (
+            self.ai_provider == "mock"
+            and self.environment.casefold() == "production"
+        ):
+            raise ValueError("the mock AI provider is development-only")
         if self.cookie_samesite == "none" and not self.cookie_secure:
             raise ValueError("SameSite=None cookies require Secure=true")
         if self.environment.casefold() == "production":

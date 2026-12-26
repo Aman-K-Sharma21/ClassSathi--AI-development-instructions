@@ -35,6 +35,8 @@ from app.schemas.lecture import (
     LectureResponse,
     LectureResponseEnvelope,
     LectureUpdateRequest,
+    TranscriptResponse,
+    TranscriptResponseEnvelope,
 )
 from app.services.lecture_service import (
     LectureNotFound,
@@ -42,9 +44,12 @@ from app.services.lecture_service import (
     LectureProcessingConflict,
     LectureRetryConflict,
     LectureStorageUnavailable,
+    LectureTranscriptNotFound,
+    LectureTranscriptNotReady,
     create_lecture,
     delete_lecture,
     get_lecture,
+    get_lecture_transcript,
     list_lectures,
     retry_failed_lecture,
     update_lecture,
@@ -152,6 +157,33 @@ def get_lecture_processing_route(
     except LecturePersistenceError:
         raise _internal_lecture_error() from None
     return LectureProcessingResponseEnvelope(data=_processing_response(lecture))
+
+
+@router.get(
+    "/lectures/{lecture_id}/transcript",
+    response_model=TranscriptResponseEnvelope,
+    summary="Get the latest transcript for an owned lecture",
+)
+def get_lecture_transcript_route(
+    lecture_id: UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> TranscriptResponseEnvelope:
+    try:
+        transcript = get_lecture_transcript(db, user.id, lecture_id)
+    except LectureTranscriptNotFound:
+        raise APIError(404, "not_found", "Transcript not found.") from None
+    except LectureTranscriptNotReady:
+        raise APIError(
+            409,
+            "processing_not_complete",
+            "Lecture processing is not complete.",
+        ) from None
+    except LecturePersistenceError:
+        raise _internal_lecture_error() from None
+    return TranscriptResponseEnvelope(
+        data=TranscriptResponse.model_validate(transcript),
+    )
 
 
 @router.patch(

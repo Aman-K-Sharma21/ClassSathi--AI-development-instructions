@@ -95,11 +95,14 @@ codes: `validation_error` (422), `authentication_required` (401),
 `provider_invalid_response` (502), `provider_unavailable` (503), and
 `internal_error` (500). Resource-specific
 errors are listed with operations below. All errors include `request_id`.
-AI/STT operations are subject to configured per-user/global quotas and
-rate-limits before provider calls. `429 rate_limited` or `429 quota_exceeded`
-includes `Retry-After` when a retry window applies. Usage is recorded without
-storing prompt/transcript content. Do not automatically retry provider calls
-without an operation-specific safe retry rule.
+Transcription provider calls are subject to the configured provider budgets
+before requests are sent. Provider rate limits and provider unavailability for
+transcription and notes generation occur in background workers: queueing
+endpoints accept the job and the worker records failures using its retry
+policy. Public processing errors are safe generic messages and do not include
+provider responses, credentials, prompts, or transcript content. Notes
+generation usage accounting is not implemented. Do not automatically retry
+provider calls without an operation-specific safe retry rule.
 
 ### Health
 
@@ -449,7 +452,7 @@ and processing/storage fields are read-only through these endpoints.
   queues the lecture; it does not perform transcription or notes generation.
 - **Errors/statuses:** `401 authentication_required`; `404 not_found`;
   `409 processing_in_progress`; `413 payload_too_large`;
-  `415 unsupported_media_type`; `422 validation_error`; `429 rate_limited`;
+  `415 unsupported_media_type`; `422 validation_error`;
   `413 audio_duration_limit_exceeded`; `422 extension_content_type_mismatch`;
   `503 storage_unavailable`; `500 internal_error`.
 
@@ -469,13 +472,19 @@ and processing/storage fields are read-only through these endpoints.
 - A failed job returns the same `200` status resource with
   `processing_status: "failed"` and `error: {"code": "processing_failed",
   "message": "Lecture processing failed."}`. The message is safe for display;
-  internal provider details are not returned.
+  internal provider details, credentials, raw provider responses, and
+  transcript contents are not returned.
 - `processing_status` is one of `awaiting_upload`, `queued`, `transcribing`,
-  `generating_notes`, `indexing`, `ready`, or `failed`. The frontend polls
-  until `ready` or `failed`; use bounded backoff and do not infer completion
-  from elapsed time.
-- In the current transcription-only phase, `ready` means a transcript was
-  committed successfully. Notes generation and indexing are not implemented.
+  `generating_notes`, `indexing`, `ready`, or `failed`. `queued` includes new
+  uploads, manual processing retries, and notes regeneration waiting for the
+  worker. `transcribing` means the worker is transcribing audio.
+  `generating_notes` means the transcript is stored and notes generation is in
+  progress. `indexing` is reserved and is not currently entered by the worker.
+  `ready` means the transcript and notes for the current processing version
+  were committed successfully, with `processing_stage: "notes_complete"`.
+  `failed` means the current job failed after the worker retry policy was
+  applied. The frontend polls until `ready` or `failed`; use bounded backoff and
+  do not infer completion from elapsed time.
 - Transcription providers are disabled by default. Groq
   (`whisper-large-v3-turbo`) is the primary provider; Cloudflare Workers AI
   (`@cf/openai/whisper-large-v3-turbo`) is the optional backup. External
@@ -483,9 +492,13 @@ and processing/storage fields are read-only through these endpoints.
   confirmation, a positive application budget, and
   `TRANSCRIPTION_EXTERNAL_PROCESSING_ENABLED=true`. Missing Cloudflare
   credentials do not prevent Groq-only operation. The worker returns a lecture
-  to `queued` or marks it `failed` according to safe failure/retry policy; the
-  public status endpoint does not expose credentials, provider response
-  bodies, or internal diagnostic text.
+  to `queued` or marks it `failed` according to safe failure/retry policy. The
+  same convention applies to background notes generation, including provider
+  rate limits and provider unavailability. These provider failures are
+  asynchronous: queueing endpoints accept the job and do not return HTTP `429`
+  or `503` for provider faults. The public status endpoint does not expose
+  credentials, provider response bodies, transcript contents, or internal
+  diagnostic text.
 - Automatic routing uses the configured Groq/Cloudflare order and only falls
   back for safe rejections, rate/quota exhaustion, supported oversize inputs,
   or empty valid responses. Authentication failures, invalid media, ownership
@@ -531,8 +544,8 @@ and processing/storage fields are read-only through these endpoints.
 
 #### `GET /api/v1/lectures/{lecture_id}/transcript`
 
-- **Purpose/auth:** retrieve the latest transcript for an owned lecture;
-  bearer required.
+- **Purpose/auth:** retrieve the latest persisted transcript version for an
+  owned lecture; bearer required. Unowned or missing lectures return `404`.
 - **Path:** `lecture_id` UUID. **Query/body:** none.
 - **Request JSON:** none.
 - **200 response:**
@@ -541,16 +554,26 @@ and processing/storage fields are read-only through these endpoints.
 {"data": {"id": "4fc2157e-50fc-4dcf-aa27-b6b92b15cedd", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "language": "en", "text": "The cell is the basic unit of life.", "segments": [{"start_seconds": 0.0, "end_seconds": 3.2, "text": "The cell is the basic unit of life."}], "created_at": "2026-12-24T10:09:00Z"}}
 ```
 
-- **Errors/statuses:** `401 authentication_required`; `404 not_found` if
-  lecture or transcript is unavailable; `409 processing_not_complete`;
-  `500 internal_error`.
+- The endpoint returns the highest persisted transcript version. It is
+  read-only and does not delete an older transcript when a newer processing
+  attempt fails.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` if the
+  lecture is missing or unowned, or if no transcript exists and processing is
+  not active; `409 processing_not_complete` when processing is active and no
+  transcript exists yet; `500 internal_error`.
 
 ## 6. Notes
 
+Notes generation runs in the background worker. All notes endpoints require a
+bearer token and check lecture ownership; missing and unowned resources both
+return `404 not_found`.
+
 #### `GET /api/v1/lectures/{lecture_id}/notes`
 
-- **Purpose/auth:** list notes versions for an owned lecture; bearer required.
-- **Path:** `lecture_id` UUID. **Query:** `limit`, `offset`.
+- **Purpose/auth:** list notes versions for an owned lecture, newest first;
+  bearer required.
+- **Path:** `lecture_id` UUID. **Query:** `limit` (1-100, default 20),
+  `offset` (0 or greater, default 0).
 - **Request JSON:** none.
 - **200 response:** pagination object whose items have `id`, `lecture_id`,
   `summary`, `key_points`, `definitions`, `source_refs`, `created_at`.
@@ -565,7 +588,8 @@ and processing/storage fields are read-only through these endpoints.
 
 #### `GET /api/v1/notes/{note_id}`
 
-- **Purpose/auth:** retrieve one owned note; bearer required.
+- **Purpose/auth:** retrieve one owned note; bearer required. Missing and
+  unowned notes both return `404 not_found`.
 - **Path:** `note_id` UUID. **Query/body:** none.
 - **Request JSON:** none.
 - **200 response:**
@@ -579,25 +603,39 @@ and processing/storage fields are read-only through these endpoints.
 
 #### `POST /api/v1/lectures/{lecture_id}/notes/generate`
 
-- **Purpose/auth:** request notes regeneration from the latest transcript;
-  bearer required.
+- **Purpose/auth:** queue notes regeneration from the transcript for the
+  lecture's current processing version; bearer required. The lecture must be
+  owned; missing and unowned lectures return `404 not_found`.
 - **Path:** `lecture_id` UUID.
-- **Request JSON:**
+- **Request JSON:** optional; omit it, send `{}`, or send:
 
 ```json
 {"include_definitions": true}
 ```
 
+- **Behaviour:** unknown fields are rejected. `include_definitions` defaults to
+  `true`. When `false`, the worker instructs the provider to return an empty
+  definitions array and rejects nonempty definitions as invalid output. The
+  server copies the transcript for the current processing version into a new
+  processing version, sets `processing_status: "queued"`, `processing_stage:
+  "queued"`, and `processing_attempt: 0`, and preserves older transcript and
+  notes versions. It refuses to copy an older transcript when no transcript
+  exists for the current processing version.
 - **202 response:**
 
 ```json
 {"data": {"lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "status": "queued", "status_url": "/api/v1/lectures/627b3195-ec09-4c7a-8dcb-899422968b6d/processing"}}
 ```
 
+- Poll `status_url` (`GET /api/v1/lectures/{lecture_id}/processing`) for worker
+  progress. Provider rate limits, timeouts, and provider unavailability happen
+  asynchronously and use the worker retry and failure policy; they are visible
+  through the processing status resource, not as synchronous `429` or `503`
+  responses from this endpoint.
 - **Errors/statuses:** `401 authentication_required`; `404 not_found`;
-  `409 transcript_not_ready` or `processing_in_progress`;
-  `422 validation_error`; `429 rate_limited`; `503 provider_unavailable`;
-  `500 internal_error`.
+  `409 transcript_not_ready` when no transcript matches the current processing
+  version or `409 processing_in_progress` when processing is active;
+  `422 validation_error`; `500 internal_error`.
 
 ## 7. AI tutor and chat
 

@@ -7,15 +7,23 @@ from threading import Event
 from typing import TypeAlias
 from uuid import UUID
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.database import SessionLocal
-from app.models import Lecture, Subject, Transcript
+from app.models import Lecture, Note, Subject, Transcript
 from app.models.types import utc_now
+from app.services.ai_service import AIError, TextGenerationProvider, get_ai_provider
 from app.services.file_service import AudioStorage, AudioStorageError, get_audio_storage
+from app.services.notes_service import (
+    NOTES_QUEUE_NO_DEFINITIONS_STAGE,
+    NOTES_QUEUE_STAGE,
+    NotePersistenceError,
+    generate_notes_with_provider,
+    store_generated_note,
+)
 from app.services.transcription import (
     TranscriptionAudioMetadata,
     TranscriptionError,
@@ -58,7 +66,7 @@ def recover_stale_jobs(
         seconds=settings.worker_stale_job_seconds,
     )
     shared_conditions = (
-        Lecture.processing_status == "transcribing",
+        Lecture.processing_status.in_(("transcribing", "generating_notes")),
         Lecture.processing_updated_at.is_not(None),
         Lecture.processing_updated_at < stale_before,
     )
@@ -67,6 +75,7 @@ def recover_stale_jobs(
             update(Lecture)
             .where(
                 *shared_conditions,
+                Lecture.processing_status == "transcribing",
                 Lecture.processing_error_code == "provider_submission_started",
             )
             .values(
@@ -82,8 +91,14 @@ def recover_stale_jobs(
             .where(
                 *shared_conditions,
                 or_(
-                    Lecture.processing_error_code.is_(None),
-                    Lecture.processing_error_code != "provider_submission_started",
+                    Lecture.processing_status == "generating_notes",
+                    and_(
+                        Lecture.processing_status == "transcribing",
+                        or_(
+                            Lecture.processing_error_code.is_(None),
+                            Lecture.processing_error_code != "provider_submission_started",
+                        ),
+                    ),
                 ),
                 Lecture.processing_attempt <= settings.transcription_max_retries,
             )
@@ -167,7 +182,15 @@ def claim_queued_lecture(
             )
             .values(
                 processing_status="transcribing",
-                processing_stage="transcribing",
+                processing_stage=case(
+                    (
+                        Lecture.processing_stage.in_(
+                            (NOTES_QUEUE_STAGE, NOTES_QUEUE_NO_DEFINITIONS_STAGE)
+                        ),
+                        Lecture.processing_stage,
+                    ),
+                    else_="transcribing",
+                ),
                 processing_attempt=Lecture.processing_attempt + 1,
                 processing_error_code=None,
                 processing_updated_at=current_time,
@@ -212,7 +235,15 @@ def claim_lecture(
             )
             .values(
                 processing_status="transcribing",
-                processing_stage="transcribing",
+                processing_stage=case(
+                    (
+                        Lecture.processing_stage.in_(
+                            (NOTES_QUEUE_STAGE, NOTES_QUEUE_NO_DEFINITIONS_STAGE)
+                        ),
+                        Lecture.processing_stage,
+                    ),
+                    else_="transcribing",
+                ),
                 processing_attempt=Lecture.processing_attempt + 1,
                 processing_error_code=None,
                 processing_updated_at=current_time,
@@ -236,6 +267,7 @@ def process_lecture(
     storage: AudioStorage,
     provider: TranscriptionProvider | None = None,
     *,
+    ai_provider: TextGenerationProvider | None = None,
     now: datetime | None = None,
 ) -> bool:
     if not claim_lecture(db, lecture_id, settings, now=now):
@@ -246,6 +278,7 @@ def process_lecture(
         settings,
         storage,
         provider,
+        ai_provider=ai_provider,
         now=now,
     )
 
@@ -257,6 +290,7 @@ def process_claimed_lecture(
     storage: AudioStorage,
     provider: TranscriptionProvider | None = None,
     *,
+    ai_provider: TextGenerationProvider | None = None,
     now: datetime | None = None,
 ) -> bool:
     current_time = now or utc_now()
@@ -276,6 +310,7 @@ def process_claimed_lecture(
         processing_version = lecture.processing_version
         processing_attempt = lecture.processing_attempt
         processing_language = lecture.processing_language
+        processing_stage = lecture.processing_stage
         object_key = lecture.audio_object_key
         content_type = lecture.audio_content_type
         size_bytes = lecture.audio_size_bytes
@@ -292,13 +327,28 @@ def process_claimed_lecture(
         raise LecturePersistenceError from None
 
     if existing_transcript is not None:
-        _complete_existing_transcript(
+        if processing_stage == NOTES_QUEUE_NO_DEFINITIONS_STAGE:
+            _set_transcript_include_definitions(
+                db,
+                lecture_id,
+                processing_version,
+                include_definitions=False,
+            )
+        if not _start_notes_stage(
             db,
             lecture_id,
             processing_version,
             current_time,
+        ):
+            return False
+        return _generate_notes_stage(
+            db,
+            lecture_id,
+            processing_version,
+            settings,
+            ai_provider,
+            current_time,
         )
-        return True
 
     if (
         object_key is None
@@ -434,22 +484,52 @@ def process_claimed_lecture(
         )
         return True
 
-    _persist_transcript(
+    if not _persist_transcript(
         db,
         lecture_id,
         processing_version,
         validated_result,
         current_time,
+    ):
+        return True
+    return _generate_notes_stage(
+        db,
+        lecture_id,
+        processing_version,
+        settings,
+        ai_provider,
+        current_time,
     )
-    return True
 
 
-def _complete_existing_transcript(
+def _set_transcript_include_definitions(
+    db: Session,
+    lecture_id: UUID,
+    processing_version: int,
+    *,
+    include_definitions: bool,
+) -> None:
+    try:
+        db.execute(
+            update(Transcript)
+            .where(
+                Transcript.lecture_id == lecture_id,
+                Transcript.processing_version == processing_version,
+            )
+            .values(include_definitions=include_definitions)
+        )
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise LecturePersistenceError from None
+
+
+def _start_notes_stage(
     db: Session,
     lecture_id: UUID,
     processing_version: int,
     now: datetime,
-) -> None:
+) -> bool:
     try:
         result = db.execute(
             update(Lecture)
@@ -459,8 +539,8 @@ def _complete_existing_transcript(
                 Lecture.processing_version == processing_version,
             )
             .values(
-                processing_status="ready",
-                processing_stage="transcription_complete",
+                processing_status="generating_notes",
+                processing_stage="generating_notes",
                 processing_error_code=None,
                 processing_updated_at=now,
                 updated_at=now,
@@ -468,11 +548,12 @@ def _complete_existing_transcript(
         )
         if result.rowcount != 1:
             db.rollback()
-            return
+            return False
         db.commit()
     except SQLAlchemyError:
         db.rollback()
         raise LecturePersistenceError from None
+    return True
 
 
 def _persist_transcript(
@@ -481,7 +562,7 @@ def _persist_transcript(
     processing_version: int,
     result: TranscriptionResult,
     now: datetime,
-) -> None:
+) -> bool:
     try:
         lecture = db.scalar(
             select(Lecture)
@@ -495,7 +576,7 @@ def _persist_transcript(
         )
         if lecture is None:
             db.rollback()
-            return
+            return False
         existing = db.scalar(
             select(Transcript.id).where(
                 Transcript.lecture_id == lecture_id,
@@ -503,13 +584,13 @@ def _persist_transcript(
             )
         )
         if existing is not None:
-            lecture.processing_status = "ready"
-            lecture.processing_stage = "transcription_complete"
+            lecture.processing_status = "generating_notes"
+            lecture.processing_stage = "generating_notes"
             lecture.processing_error_code = None
             lecture.processing_updated_at = now
             lecture.updated_at = now
             db.commit()
-            return
+            return True
 
         transcript = Transcript(
             lecture_id=lecture_id,
@@ -525,14 +606,16 @@ def _persist_transcript(
                 for segment in result.segments
             ],
             provider=result.provider,
+            include_definitions=True,
         )
         db.add(transcript)
-        lecture.processing_status = "ready"
-        lecture.processing_stage = "transcription_complete"
+        lecture.processing_status = "generating_notes"
+        lecture.processing_stage = "generating_notes"
         lecture.processing_error_code = None
         lecture.processing_updated_at = now
         lecture.updated_at = now
         db.commit()
+        return True
     except IntegrityError:
         db.rollback()
         try:
@@ -543,11 +626,162 @@ def _persist_transcript(
                 )
             )
             if existing is not None:
-                return
+                return False
         except SQLAlchemyError:
             db.rollback()
             raise LecturePersistenceError from None
         raise LecturePersistenceError from None
+    except SQLAlchemyError:
+        db.rollback()
+        raise LecturePersistenceError from None
+
+
+def _generate_notes_stage(
+    db: Session,
+    lecture_id: UUID,
+    processing_version: int,
+    settings: Settings,
+    ai_provider: TextGenerationProvider | None,
+    now: datetime,
+) -> bool:
+    try:
+        row = db.execute(
+            select(Lecture.title, Subject.user_id)
+            .join(Subject, Lecture.subject_id == Subject.id)
+            .where(
+                Lecture.id == lecture_id,
+                Lecture.processing_status == "generating_notes",
+                Lecture.processing_version == processing_version,
+            )
+        ).first()
+        if row is None:
+            db.rollback()
+            return False
+        lecture_title, owner_id = row
+        del owner_id
+        transcript = db.scalar(
+            select(Transcript).where(
+                Transcript.lecture_id == lecture_id,
+                Transcript.processing_version == processing_version,
+            )
+        )
+        if transcript is None:
+            db.rollback()
+            _record_failure(
+                db,
+                lecture_id,
+                processing_version,
+                error_code="transcript_missing",
+                retryable=False,
+                settings=settings,
+                now=now,
+                expected_status="generating_notes",
+            )
+            return True
+        existing_note = db.scalar(
+            select(Note.id).where(
+                Note.lecture_id == lecture_id,
+                Note.processing_version == processing_version,
+            )
+        )
+        if existing_note is not None:
+            db.rollback()
+            _mark_notes_ready(db, lecture_id, processing_version, now)
+            return True
+        transcript_id = transcript.id
+        transcript_text = transcript.text
+        transcript_segments = [dict(segment) for segment in transcript.segments]
+        include_definitions = bool(transcript.include_definitions)
+        db.rollback()
+    except SQLAlchemyError:
+        db.rollback()
+        raise LecturePersistenceError from None
+
+    selected_provider = ai_provider
+    try:
+        if selected_provider is None:
+            selected_provider = get_ai_provider(settings)
+        generated = asyncio.run(
+            generate_notes_with_provider(
+                lecture_title=lecture_title,
+                transcript_text=transcript_text,
+                transcript_segments=transcript_segments,
+                settings=settings,
+                provider=selected_provider,
+                include_definitions=include_definitions,
+            )
+        )
+    except AIError as exc:
+        _record_failure(
+            db,
+            lecture_id,
+            processing_version,
+            error_code=exc.code,
+            retryable=exc.retryable,
+            settings=settings,
+            now=now,
+            retry_after_seconds=exc.retry_after_seconds,
+            expected_status="generating_notes",
+        )
+        return True
+    except Exception:
+        _LOGGER.error(
+            "notes generation outcome could not be confirmed",
+            extra={"lecture_id": str(lecture_id)},
+        )
+        _record_failure(
+            db,
+            lecture_id,
+            processing_version,
+            error_code="notes_generation_failed",
+            retryable=False,
+            settings=settings,
+            now=now,
+            expected_status="generating_notes",
+        )
+        return True
+
+    try:
+        store_generated_note(
+            db,
+            lecture_id=lecture_id,
+            processing_version=processing_version,
+            transcript_id=transcript_id,
+            generated=generated,
+            now=now,
+            expected_status="generating_notes",
+        )
+    except NotePersistenceError:
+        raise LecturePersistenceError from None
+    return True
+
+
+def _mark_notes_ready(
+    db: Session,
+    lecture_id: UUID,
+    processing_version: int,
+    now: datetime,
+) -> None:
+    try:
+        result = db.execute(
+            update(Lecture)
+            .where(
+                Lecture.id == lecture_id,
+                Lecture.processing_status == "generating_notes",
+                Lecture.processing_version == processing_version,
+            )
+            .values(
+                processing_status="ready",
+                processing_stage="notes_complete",
+                processing_error_code=None,
+                processing_updated_at=now,
+                updated_at=now,
+            )
+        )
+        if result.rowcount != 1:
+            db.rollback()
+            return
+        db.commit()
     except SQLAlchemyError:
         db.rollback()
         raise LecturePersistenceError from None
@@ -563,13 +797,14 @@ def _record_failure(
     settings: Settings,
     now: datetime,
     retry_after_seconds: float | None = None,
+    expected_status: str = "transcribing",
 ) -> None:
     should_retry = retryable
     try:
         attempt = db.scalar(
             select(Lecture.processing_attempt).where(
                 Lecture.id == lecture_id,
-                Lecture.processing_status == "transcribing",
+                Lecture.processing_status == expected_status,
                 Lecture.processing_version == processing_version,
             )
         )
@@ -589,7 +824,7 @@ def _record_failure(
             update(Lecture)
             .where(
                 Lecture.id == lecture_id,
-                Lecture.processing_status == "transcribing",
+                Lecture.processing_status == expected_status,
                 Lecture.processing_version == processing_version,
             )
             .values(
@@ -605,7 +840,7 @@ def _record_failure(
             return
         db.commit()
         _LOGGER.warning(
-            "lecture transcription attempt did not complete",
+            "lecture processing attempt did not complete",
             extra={
                 "lecture_id": str(lecture_id),
                 "error_code": error_code,
@@ -624,6 +859,7 @@ def run_worker(
     session_factory: SessionFactory = SessionLocal,
     storage: AudioStorage | None = None,
     provider: TranscriptionProvider | None = None,
+    ai_provider: TextGenerationProvider | None = None,
 ) -> None:
     active_settings = settings or get_settings()
     shutdown_event = stop_event or Event()
@@ -642,6 +878,7 @@ def run_worker(
                     active_settings,
                     active_storage,
                     provider,
+                    ai_provider=ai_provider,
                 )
         except LecturePersistenceError:
             _LOGGER.error("lecture worker database operation failed")

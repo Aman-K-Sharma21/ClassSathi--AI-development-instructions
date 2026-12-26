@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     ForeignKey,
     Index,
@@ -153,6 +154,12 @@ class Transcript(Base):
     language: Mapped[str | None] = mapped_column(String(16), nullable=True)
     segments: Mapped[list[dict[str, object]]] = mapped_column(JSON, nullable=False)
     provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    include_definitions: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="1",
+    )
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),
         nullable=False,

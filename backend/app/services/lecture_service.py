@@ -7,7 +7,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.models import Lecture, Subject
+from app.models import Lecture, Subject, Transcript
 from app.models.types import utc_now
 from app.services.file_service import (
     AudioStorage,
@@ -41,6 +41,14 @@ class LecturePersistenceError(Exception):
 
 
 class LectureRetryConflict(Exception):
+    pass
+
+
+class LectureTranscriptNotFound(Exception):
+    pass
+
+
+class LectureTranscriptNotReady(Exception):
     pass
 
 
@@ -142,6 +150,45 @@ def get_lecture(db: Session, user_id: UUID, lecture_id: UUID) -> Lecture:
     if lecture is None:
         raise LectureNotFound
     return lecture
+
+
+def get_lecture_transcript(
+    db: Session,
+    user_id: UUID,
+    lecture_id: UUID,
+) -> Transcript:
+    try:
+        lecture = db.scalar(
+            select(Lecture)
+            .join(Subject, Lecture.subject_id == Subject.id)
+            .where(
+                Lecture.id == lecture_id,
+                Subject.user_id == user_id,
+            )
+        )
+        if lecture is None:
+            raise LectureTranscriptNotFound
+        transcript = db.scalar(
+            select(Transcript)
+            .where(Transcript.lecture_id == lecture_id)
+            .order_by(
+                Transcript.processing_version.desc(),
+                Transcript.created_at.desc(),
+                Transcript.id.desc(),
+            )
+            .limit(1)
+        )
+        processing_status = lecture.processing_status
+    except LectureTranscriptNotFound:
+        raise
+    except SQLAlchemyError:
+        db.rollback()
+        raise LecturePersistenceError from None
+    if transcript is None:
+        if processing_status in _ACTIVE_PROCESSING_STATUSES:
+            raise LectureTranscriptNotReady
+        raise LectureTranscriptNotFound
+    return transcript
 
 
 def update_lecture(
@@ -327,6 +374,23 @@ def retry_failed_lecture(
         processing_error_code = lecture.processing_error_code
         processing_version = lecture.processing_version
         processing_updated_at = lecture.processing_updated_at
+        failed_transcript = db.scalar(
+            select(Transcript).where(
+                Transcript.lecture_id == lecture_id,
+                Transcript.processing_version == processing_version,
+            )
+        )
+        transcript_snapshot = (
+            {
+                "text": failed_transcript.text,
+                "language": failed_transcript.language,
+                "segments": [dict(segment) for segment in failed_transcript.segments],
+                "provider": failed_transcript.provider,
+                "include_definitions": failed_transcript.include_definitions,
+            }
+            if failed_transcript is not None
+            else None
+        )
         db.rollback()
 
         if (
@@ -350,6 +414,7 @@ def retry_failed_lecture(
         ):
             raise LectureRetryConflict
 
+        new_version = processing_version + 1
         result = db.execute(
             update(Lecture)
             .where(
@@ -364,7 +429,7 @@ def retry_failed_lecture(
                 processing_status="queued",
                 processing_stage="queued",
                 processing_attempt=0,
-                processing_version=processing_version + 1,
+                processing_version=new_version,
                 processing_error_code=None,
                 processing_updated_at=current_time,
                 updated_at=current_time,
@@ -374,6 +439,18 @@ def retry_failed_lecture(
         if result.rowcount != 1:
             db.rollback()
             raise LectureRetryConflict
+        if transcript_snapshot is not None:
+            db.add(
+                Transcript(
+                    lecture_id=lecture_id,
+                    processing_version=new_version,
+                    text=transcript_snapshot["text"],
+                    language=transcript_snapshot["language"],
+                    segments=transcript_snapshot["segments"],
+                    provider=transcript_snapshot["provider"],
+                    include_definitions=transcript_snapshot["include_definitions"],
+                )
+            )
         db.commit()
         retried_lecture = _get_owned_lecture(db, user_id, lecture_id)
         if retried_lecture is None:

@@ -10,6 +10,7 @@ from app.core.exceptions import APIError
 from app.routes.auth import router as auth_router
 from app.routes.health import router as health_router
 from app.routes.lectures import router as lectures_router
+from app.routes.notes import router as notes_router
 from app.routes.subjects import router as subjects_router
 
 
@@ -37,6 +38,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(auth_router, prefix=settings.api_v1_prefix)
     application.include_router(subjects_router, prefix=settings.api_v1_prefix)
     application.include_router(lectures_router, prefix=settings.api_v1_prefix)
+    application.include_router(notes_router, prefix=settings.api_v1_prefix)
 
     @application.exception_handler(APIError)
     async def api_error_handler(request: Request, exc: APIError) -> JSONResponse:

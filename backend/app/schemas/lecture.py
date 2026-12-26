@@ -182,3 +182,24 @@ class LectureProcessingResponse(BaseModel):
 
 class LectureProcessingResponseEnvelope(BaseModel):
     data: LectureProcessingResponse
+
+
+class TranscriptSegmentResponse(BaseModel):
+    start_seconds: float
+    end_seconds: float
+    text: str
+
+
+class TranscriptResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    lecture_id: UUID
+    language: str | None
+    text: str
+    segments: list[TranscriptSegmentResponse]
+    created_at: datetime
+
+
+class TranscriptResponseEnvelope(BaseModel):
+    data: TranscriptResponse

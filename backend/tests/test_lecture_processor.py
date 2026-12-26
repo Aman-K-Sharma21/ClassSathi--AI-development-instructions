@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+import json
 from pathlib import Path
 from threading import Event
 import wave
@@ -14,7 +15,8 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.core.security import create_access_token
-from app.models import Lecture, Subject, Transcript, User
+from app.models import Lecture, Note, Subject, Transcript, User
+from app.services.ai_service import AIResult
 from app.services.file_service import AudioStorage, get_audio_storage
 from app.services.provider_manager import (
     TranscriptionProviderManager,
@@ -57,6 +59,33 @@ class SuccessfulProvider:
             segments=(),
             provider=self.provider_name,
             model="test-v1",
+        )
+
+
+class SuccessfulAIProvider:
+    provider_name = "test-ai"
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        system_prompt: str | None = None,
+        json_mode: bool = False,
+        model: str | None = None,
+        temperature: float | None = None,
+    ) -> AIResult:
+        del prompt, system_prompt, json_mode, model, temperature
+        return AIResult(
+            content=json.dumps(
+                {
+                    "summary": "Cells are the basic units of life.",
+                    "key_points": ["Cells contain specialized structures."],
+                    "definitions": [],
+                    "source_refs": [],
+                }
+            ),
+            provider=self.provider_name,
+            model="test-ai-v1",
         )
 
 
@@ -184,6 +213,7 @@ def test_queued_lecture_retrieves_private_audio_and_persists_transcript(
             auth_settings,
             storage,
             provider,
+            ai_provider=SuccessfulAIProvider(),
         )
 
     assert provider.audio_path is not None
@@ -197,10 +227,11 @@ def test_queued_lecture_retrieves_private_audio_and_persists_transcript(
         transcript = db.scalar(
             select(Transcript).where(Transcript.lecture_id == lecture_id)
         )
+        note = db.scalar(select(Note).where(Note.lecture_id == lecture_id))
         assert lecture is not None
         assert lecture.subject.user_id == user.id
         assert lecture.processing_status == "ready"
-        assert lecture.processing_stage == "transcription_complete"
+        assert lecture.processing_stage == "notes_complete"
         assert lecture.processing_attempt == 1
         assert lecture.processing_error_code is None
         assert transcript is not None
@@ -209,6 +240,9 @@ def test_queued_lecture_retrieves_private_audio_and_persists_transcript(
         assert transcript.provider == "test-provider"
         assert transcript.segments == []
         assert object_key not in transcript.text
+        assert note is not None
+        assert note.transcript_id == transcript.id
+        assert note.summary == "Cells are the basic units of life."
 
 
 def test_repeated_processing_does_not_duplicate_transcript(
@@ -222,17 +256,38 @@ def test_repeated_processing_does_not_duplicate_transcript(
     )
     provider = SuccessfulProvider()
 
+    ai_provider = SuccessfulAIProvider()
     with Session(auth_engine) as db:
-        assert process_lecture(db, lecture_id, auth_settings, storage, provider)
+        assert process_lecture(
+            db,
+            lecture_id,
+            auth_settings,
+            storage,
+            provider,
+            ai_provider=ai_provider,
+        )
     with Session(auth_engine) as db:
-        assert not process_lecture(db, lecture_id, auth_settings, storage, provider)
-        count = db.scalar(
+        assert not process_lecture(
+            db,
+            lecture_id,
+            auth_settings,
+            storage,
+            provider,
+            ai_provider=ai_provider,
+        )
+        transcript_count = db.scalar(
             select(func.count())
             .select_from(Transcript)
             .where(Transcript.lecture_id == lecture_id)
         )
+        note_count = db.scalar(
+            select(func.count())
+            .select_from(Note)
+            .where(Note.lecture_id == lecture_id)
+        )
 
-    assert count == 1
+    assert transcript_count == 1
+    assert note_count == 1
 
 
 def test_two_worker_claims_cannot_claim_the_same_queued_lecture(
@@ -765,19 +820,31 @@ def test_worker_processes_lecture_through_provider_manager(
             ),
             providers={"groq": ManagedStubProvider()},
         )
-        assert process_claimed_lecture(db, lecture_id, settings, storage, manager) is True
+        assert (
+            process_claimed_lecture(
+                db,
+                lecture_id,
+                settings,
+                storage,
+                manager,
+                ai_provider=SuccessfulAIProvider(),
+            )
+            is True
+        )
 
     with Session(auth_engine) as db:
         lecture = db.get(Lecture, lecture_id)
         transcript = db.scalar(
             select(Transcript).where(Transcript.lecture_id == lecture_id)
         )
+        note = db.scalar(select(Note).where(Note.lecture_id == lecture_id))
         assert lecture is not None
         assert lecture.processing_status == "ready"
         assert lecture.processing_error_code is None
         assert transcript is not None
         assert transcript.provider == "groq"
         assert transcript.text == "Managed provider transcript."
+        assert note is not None
 
 
 def test_worker_rejects_disallowed_provider_from_provider_manager(
