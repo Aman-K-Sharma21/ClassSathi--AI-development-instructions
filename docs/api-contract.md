@@ -738,6 +738,33 @@ return `404 not_found`.
 
 ## 8. Quizzes and attempts
 
+### Quiz scoring policy
+
+- Each multiple-choice question is worth 1 point.
+- A correct answer earns 1 point. An incorrect answer earns 0 points.
+- There is no partial credit.
+- `score` is the number of points earned, from 0 to `question_count`. It is
+  not a percentage.
+- `correct_count` is the number of correctly answered questions.
+- Grading is deterministic and uses only server-side database data: the
+  private `Question.correct_answer` value is compared with the stored
+  `QuizAnswer.answer` value. Client-supplied scores, correctness values, and
+  answer keys are rejected.
+- Correctness, points, total score, correct count, and explanations are not
+  available before submission. Quiz generation and quiz retrieval responses
+  omit `explanation` completely. After grading, students see per-answer
+  `is_correct`, `points_awarded`, stored `explanation`, total `score`, and
+  `correct_count`. The raw `correct_answer` field and answer-key dictionary
+  are never exposed.
+- Grading, answer persistence, and attempt closure happen in one transaction.
+  An attempt is never left partially graded.
+- Identical resubmission is idempotent. A previously submitted attempt with
+  null grading fields is safely graded through an identical resubmission on
+  the explicit POST submission workflow. GET attempt endpoints are strictly
+  read-only and never grade or modify attempts. An already graded result is
+  not overwritten. A conflicting resubmission returns
+  `409 attempt_already_submitted`.
+
 #### `POST /api/v1/lectures/{lecture_id}/quizzes`
 
 - **Purpose/auth:** generate a quiz from an owned lecture; bearer required.
@@ -748,15 +775,15 @@ return `404 not_found`.
 {"title": "Cell review", "question_count": 5, "difficulty": "mixed", "question_types": ["multiple_choice"]}
 ```
 
-- `question_count` is proposed as 1–20; `difficulty` is `easy`, `medium`,
+- `question_count` is 1–20 (default 5); `difficulty` is `easy`, `medium`,
   `hard`, or `mixed` (default `mixed`); optional `question_types` defaults to
-  `["multiple_choice"]` and MVP supports only `multiple_choice`. Bounds must
-  be configurable and approved before launch.
+  `["multiple_choice"]` and MVP supports only `multiple_choice`.
 
-- **201 response:** the created quiz and its safe question content:
+- **201 response:** the created quiz and its safe question content. Question
+  responses never include `correct_answer` or `explanation`:
 
 ```json
-{"data": {"id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "title": "Cell review", "questions": [{"id": "9e46f9f8-5147-4861-8aca-07fe9f448d9f", "position": 0, "question_type": "multiple_choice", "prompt": "What surrounds the cell?", "options": ["Cell membrane", "Ribosome"], "explanation": null}]}}
+{"data": {"id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "title": "Cell review", "questions": [{"id": "9e46f9f8-5147-4861-8aca-07fe9f448d9f", "position": 0, "question_type": "multiple_choice", "prompt": "What surrounds the cell?", "options": ["Cell membrane", "Ribosome"]}]}}
 ```
 
 - **Errors/statuses:** `401 authentication_required`; `404 not_found`;
@@ -789,20 +816,29 @@ return `404 not_found`.
 - **200 response:**
 
 ```json
-{"data": {"id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "title": "Cell review", "questions": [{"id": "9e46f9f8-5147-4861-8aca-07fe9f448d9f", "position": 0, "question_type": "multiple_choice", "prompt": "What surrounds the cell?", "options": ["Cell membrane", "Ribosome"], "explanation": null}]}}
+{"data": {"id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "title": "Cell review", "questions": [{"id": "9e46f9f8-5147-4861-8aca-07fe9f448d9f", "position": 0, "question_type": "multiple_choice", "prompt": "What surrounds the cell?", "options": ["Cell membrane", "Ribosome"]}]}}
 ```
 
 - **Errors/statuses:** `401 authentication_required`; `404 not_found`;
-  `500 internal_error`. `correct_answer` is never included.
+  `500 internal_error`. `correct_answer` and `explanation` are never included.
 
-#### `DELETE /api/v1/quizzes/{quiz_id}`
+#### `DELETE /api/v1/quizzes/{quiz_id}` — DEFERRED, NOT IMPLEMENTED
 
-- **Purpose/auth:** delete caller-owned quiz and dependent attempts; bearer required.
-- **Path:** `quiz_id` UUID. **Query/body:** none.
-- **Request JSON:** none.
-- **204 response:** no body.
-- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
-  `500 internal_error`.
+- **Status:** deferred; no matching backend route exists. Do not call this
+  endpoint from the frontend.
+- **Reason:** `Question.quiz_id`, `QuizAttempt.quiz_id`, and
+  `QuizAnswer.question_id` use `ON DELETE CASCADE`. Deleting a quiz would
+  recursively delete its questions, attempts, submitted answers, and graded
+  results. Attempts and graded results are educational history and must not
+  be destroyed silently by quiz deletion.
+- **Required future design:** define an explicit retention policy and data
+  model before implementing deletion. Options include a soft-delete/archive
+  field on quizzes, with quiz listing, retrieval, and attempt creation
+  excluding archived rows while preserving attempt history, or decoupling
+  attempts from live quizzes with immutable snapshots and nullable/snapshot
+  references. The design must define historical attempt access, ownership,
+  retention, purge, and restore rules. No destructive quiz deletion endpoint
+  is supported until then.
 
 #### `POST /api/v1/quizzes/{quiz_id}/attempts`
 
@@ -823,12 +859,14 @@ return `404 not_found`.
 - **Purpose/auth:** list caller's attempts for an owned quiz; bearer required.
 - **Path:** `quiz_id` UUID. **Query:** `limit`, `offset`.
 - **Request JSON:** none.
-- **200 response:** paginated attempt summaries with `id`, `status`,
-  `score`, `correct_count`, `question_count`, `started_at`, `submitted_at`.
+- **200 response:** paginated attempt summaries with `id`, `quiz_id`,
+  `status`, `score`, `correct_count`, `question_count`, `started_at`,
+  `submitted_at`. `score` is earned points, not a percentage. This GET endpoint
+  is read-only and never grades or modifies attempts.
 - **Example response:**
 
 ```json
-{"data": {"items": [{"id": "0cb4496e-dc44-40ed-9b51-88a94dbed72c", "status": "submitted", "score": 80.0, "correct_count": 4, "question_count": 5, "started_at": "2026-12-24T10:25:00Z", "submitted_at": "2026-12-24T10:30:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+{"data": {"items": [{"id": "0cb4496e-dc44-40ed-9b51-88a94dbed72c", "quiz_id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "status": "submitted", "score": 4.0, "correct_count": 4, "question_count": 5, "started_at": "2026-12-24T10:25:00Z", "submitted_at": "2026-12-24T10:30:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
 ```
 
 - **Errors/statuses:** `401 authentication_required`; `404 not_found`;
@@ -839,12 +877,20 @@ return `404 not_found`.
 - **Purpose/auth:** retrieve caller's attempt and results if submitted; bearer required.
 - **Path:** `attempt_id` UUID. **Query/body:** none.
 - **Request JSON:** none.
-- **200 response:** same attempt summary plus submitted answers and,
-  after submission only, correctness and explanations.
+- **200 response:** same attempt summary plus submitted answers. Before
+  submission, `answers` is empty and score, correct count, correctness,
+  points, and explanations are null. Active attempts and submitted ungraded
+  legacy attempts never expose explanations. After grading, each answer includes
+  `is_correct`, `points_awarded`, and the stored `explanation`; `score` is
+  earned points and `correct_count` is the number correct. This GET endpoint is
+  strictly read-only and never grades or modifies attempts. A legacy submitted
+  attempt with null grading fields returns null score, correct count,
+  correctness, points, and explanations until an identical resubmission
+  recovers grading through POST. `correct_answer` is never exposed.
 - **Example response:**
 
 ```json
-{"data": {"id": "0cb4496e-dc44-40ed-9b51-88a94dbed72c", "quiz_id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "status": "submitted", "score": 80.0, "correct_count": 4, "question_count": 5, "answers": [{"question_id": "9e46f9f8-5147-4861-8aca-07fe9f448d9f", "answer": "Cell membrane", "is_correct": true, "points_awarded": 1.0}], "submitted_at": "2026-12-24T10:30:00Z"}}
+{"data": {"id": "0cb4496e-dc44-40ed-9b51-88a94dbed72c", "quiz_id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "status": "submitted", "score": 4.0, "correct_count": 4, "question_count": 5, "started_at": "2026-12-24T10:25:00Z", "submitted_at": "2026-12-24T10:30:00Z", "answers": [{"question_id": "9e46f9f8-5147-4861-8aca-07fe9f448d9f", "answer": "Cell membrane", "is_correct": true, "points_awarded": 1.0, "explanation": "The cell membrane controls what enters and leaves the cell."}]}}
 ```
 
 - **Errors/statuses:** `401 authentication_required`; `404 not_found`;
@@ -852,7 +898,10 @@ return `404 not_found`.
 
 #### `POST /api/v1/quiz-attempts/{attempt_id}/submit`
 
-- **Purpose/auth:** submit answers and calculate score on server; bearer required.
+- **Purpose/auth:** submit answers, grade them on the server, and close the
+  attempt; bearer required. Answer persistence, correctness evaluation,
+  points assignment, final score, and submission state commit in one
+  transaction.
 - **Path:** `attempt_id` UUID.
 - **Request JSON:**
 
@@ -860,18 +909,25 @@ return `404 not_found`.
 {"answers": [{"question_id": "9e46f9f8-5147-4861-8aca-07fe9f448d9f", "answer": "Cell membrane"}]}
 ```
 
-- **200 response:**
+- **200 response:** the graded attempt summary and safe student feedback.
+  Each answer includes `is_correct`, `points_awarded`, and the stored
+  `explanation`. `score` is earned points (0 to `question_count`), not a
+  percentage; `correct_count` is the number correct. `correct_answer` is never
+  exposed.
 
 ```json
-{"data": {"id": "0cb4496e-dc44-40ed-9b51-88a94dbed72c", "quiz_id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "status": "submitted", "score": 80.0, "correct_count": 4, "question_count": 5, "answers": [{"question_id": "9e46f9f8-5147-4861-8aca-07fe9f448d9f", "answer": "Cell membrane", "is_correct": true, "points_awarded": 1.0}], "submitted_at": "2026-12-24T10:30:00Z"}}
+{"data": {"id": "0cb4496e-dc44-40ed-9b51-88a94dbed72c", "quiz_id": "ea4c3ae7-e68a-42db-a176-6ed6bbb32f94", "status": "submitted", "score": 4.0, "correct_count": 4, "question_count": 5, "started_at": "2026-12-24T10:25:00Z", "submitted_at": "2026-12-24T10:30:00Z", "answers": [{"question_id": "9e46f9f8-5147-4861-8aca-07fe9f448d9f", "answer": "Cell membrane", "is_correct": true, "points_awarded": 1.0, "explanation": "The cell membrane controls what enters and leaves the cell."}]}}
 ```
 
-Repeating an identical submission returns the same result; different
-resubmission returns conflict.
+Repeating an identical submission returns the same graded result without
+overwriting an already graded result. A previously submitted attempt with null
+scores is safely graded on an identical resubmission through this explicit
+POST workflow when its stored answer set is complete and valid. The original
+`submitted_at` is preserved. A different resubmission returns conflict.
 - **Errors/statuses:** `401 authentication_required`; `404 not_found`;
   `409 attempt_already_submitted`; `422 validation_error` for unknown,
   duplicate, missing-required, or malformed answers; `500 internal_error`.
-  Client score/correctness/answer-key fields are rejected.
+  Client score, correctness, points, or answer-key fields are rejected.
 
 ## 9. Flashcards
 

@@ -178,8 +178,11 @@ class QuizAnswer(Base):
         nullable=False,
     )
     answer: Mapped[object] = mapped_column(JSON, nullable=False)
-    is_correct: Mapped[bool] = mapped_column(Boolean, nullable=False)
-    points_awarded: Mapped[Decimal] = mapped_column(Numeric(6, 2), nullable=False)
+    is_correct: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    points_awarded: Mapped[Decimal | None] = mapped_column(
+        Numeric(6, 2),
+        nullable=True,
+    )
     answered_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),
         nullable=False,
