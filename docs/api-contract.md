@@ -933,62 +933,31 @@ POST workflow when its stored answer set is complete and valid. The original
 
 #### `POST /api/v1/lectures/{lecture_id}/flashcards/generate`
 
-- **Purpose/auth:** generate cards from owned lecture; bearer required.
+- **Purpose/auth:** generate cards from an owned lecture transcript; bearer required.
 - **Path:** `lecture_id` UUID.
-- **Request JSON:**
+- **Request JSON:** `{"count": 10}`. `count` is optional, defaults to 10, and must be an integer from 1 to 20. Unknown fields are rejected.
+- **201 response:** `data.items` contains the newly generated cards:
 
 ```json
-{"count": 10}
+{"data": {"items": [{"id": "2dd46221-2afc-4612-9f7a-f1e2c32fa98e", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "front": "What is a cell?", "back": "The basic unit of life.", "due_at": "2026-12-24T11:00:00Z", "source_refs": [{"start_seconds": 0.0, "end_seconds": 2.0}]}]}}
 ```
 
-- `count` is proposed as 1–20 and must be configurable/approved before launch.
-
-- **201 response:** `data` contains the newly generated cards:
-
-```json
-{"data": {"items": [{"id": "2dd46221-2afc-4612-9f7a-f1e2c32fa98e", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "front": "What is a cell?", "back": "The basic unit of life.", "due_at": "2026-12-24T11:00:00Z", "source_refs": []}]}}
-```
-
-- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
-  `409 source_not_ready`; `422 validation_error` for invalid request input;
-  `429 rate_limited`; `502 provider_invalid_response`; `503 provider_unavailable`;
-  `504 provider_timeout`; `500 internal_error`. Generation is synchronous and
-  bounded in the MVP; it does not create an untracked job.
+- Card fields are `id`, `lecture_id`, `front`, `back`, `due_at`, and `source_refs`. Responses do not expose `user_id`, scheduling internals such as `ease_factor` or `interval_days`, or review records.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for a missing or unowned lecture; `409 source_not_ready` for an unready lecture or stale/missing transcript; `422 validation_error` for invalid request input; `429 rate_limited`; `502 provider_invalid_response`; `503 provider_unavailable`; `504 provider_timeout`; `500 internal_error`. Generation is synchronous and bounded in the MVP; it does not create an untracked job.
 
 #### `GET /api/v1/flashcards`
 
-- **Purpose/auth:** list caller's cards; bearer required.
-- **Query:** optional `lecture_id`, `due_before` UTC timestamp, `limit`, `offset`.
+- **Purpose/auth:** list caller-owned cards; bearer required.
+- **Query:** optional `lecture_id` UUID, `due_before` timezone-aware UTC timestamp, `limit` (default 20, range 1–100), and `offset` (default 0, minimum 0).
 - **Request JSON:** none.
-- **200 response:** paginated card objects with `id`, `lecture_id`, `front`,
-  `back`, `due_at`, `source_refs`.
+- **200 response:** paginated card objects with `id`, `lecture_id`, `front`, `back`, `due_at`, and `source_refs`. When `due_before` is supplied, only cards with `due_at` at or before that timestamp are returned. Results are ordered by `created_at` descending, then `id` ascending.
 - **Example response:**
 
 ```json
-{"data": {"items": [{"id": "2dd46221-2afc-4612-9f7a-f1e2c32fa98e", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "front": "What is a cell?", "back": "The basic unit of life.", "due_at": "2026-12-25T10:00:00Z", "source_refs": []}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+{"data": {"items": [{"id": "2dd46221-2afc-4612-9f7a-f1e2c32fa98e", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "front": "What is a cell?", "back": "The basic unit of life.", "due_at": "2026-12-25T10:00:00Z", "source_refs": [{"start_seconds": 0.0, "end_seconds": 2.0}]}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
 ```
 
-- **Errors/statuses:** `401 authentication_required`; `404 not_found` for
-  unowned lecture filter; `422 validation_error`; `500 internal_error`.
-
-#### `GET /api/v1/flashcards/due`
-
-- **Purpose/auth:** list due cards for the caller; bearer required.
-- **Query:** optional `subject_id`, `limit`, `offset`.
-- **Request JSON:** none.
-- **200 response:** paginated card objects; only cards due at or before current
-  UTC time are returned.
-- **Example response:**
-
-```json
-{"data": {"items": [], "pagination": {"limit": 20, "offset": 0, "total": 0}}}
-```
-
-- **Errors/statuses:** `401 authentication_required`; `404 not_found` for
-  unowned subject filter; `422 validation_error`; `500 internal_error`.
-
-Register this static `/due` route before the `/{flashcard_id}` route so the
-literal path is not parsed as an ID.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for an unowned lecture filter; `422 validation_error`; `500 internal_error`.
 
 #### `GET /api/v1/flashcards/{flashcard_id}`
 
@@ -998,61 +967,26 @@ literal path is not parsed as an ID.
 - **200 response:**
 
 ```json
-{"data": {"id": "2dd46221-2afc-4612-9f7a-f1e2c32fa98e", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "front": "What is a cell?", "back": "The basic unit of life.", "due_at": "2026-12-25T10:00:00Z", "source_refs": []}}
+{"data": {"id": "2dd46221-2afc-4612-9f7a-f1e2c32fa98e", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "front": "What is a cell?", "back": "The basic unit of life.", "due_at": "2026-12-25T10:00:00Z", "source_refs": [{"start_seconds": 0.0, "end_seconds": 2.0}]}}
 ```
 
-- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
-  `500 internal_error`.
-
-#### `PATCH /api/v1/flashcards/{flashcard_id}`
-
-- **Purpose/auth:** edit caller-owned card content; bearer required.
-- **Path:** `flashcard_id` UUID.
-- **Request JSON:**
-
-```json
-{"front": "Define a cell.", "back": "The smallest structural and functional unit of life."}
-```
-
-- **200 response:**
-
-```json
-{"data": {"id": "2dd46221-2afc-4612-9f7a-f1e2c32fa98e", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "front": "Define a cell.", "back": "The smallest structural and functional unit of life.", "due_at": "2026-12-25T10:00:00Z", "source_refs": []}}
-```
-
-- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
-  `422 validation_error`; `500 internal_error`.
-
-#### `DELETE /api/v1/flashcards/{flashcard_id}`
-
-- **Purpose/auth:** delete card and its review history; bearer required.
-- **Path:** `flashcard_id` UUID. **Query/body:** none.
-- **Request JSON:** none.
-- **204 response:** no body.
-- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
-  `500 internal_error`.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`; `500 internal_error`.
 
 #### `POST /api/v1/flashcards/{flashcard_id}/reviews`
 
-- **Purpose/auth:** record review and calculate next due date; bearer required.
+- **Purpose/auth:** record a caller-owned flashcard review, update its spaced-repetition schedule, and return the next due date; bearer required.
 - **Path:** `flashcard_id` UUID.
-- **Header:** required UUID `Idempotency-Key`; replaying the same key and body
-  returns the original result, while reusing it with a different body returns
-  `409 idempotency_key_reused`.
-- **Request JSON:**
-
-```json
-{"rating": "good"}
-```
-
+- **Header:** required UUID `Idempotency-Key`. Replaying the same key with the same flashcard and rating returns the original result without changing the schedule. Reusing the key with a different rating or a different flashcard returns `409 idempotency_key_reused`.
+- **Request JSON:** `{"rating": "good"}`. Allowed values are `again`, `hard`, `good`, and `easy`. Unknown fields are rejected. Ratings map to SM-2 quality values: `again` = 0 (failed recall), `hard` = 3, `good` = 4, and `easy` = 5.
 - **201 response:**
 
 ```json
-{"data": {"review_id": "70e6f4a8-f0e9-4ee9-88ae-f015cf4881ac", "flashcard_id": "2dd46221-2afc-4612-9f7a-f1e2c32fa98e", "rating": "good", "reviewed_at": "2026-12-24T10:40:00Z", "due_at": "2026-12-26T10:40:00Z", "interval_days": 2}}
+{"data": {"review_id": "70e6f4a8-f0e9-4ee9-88ae-f015cf4881ac", "flashcard_id": "2dd46221-2afc-4612-9f7a-f1e2c32fa98e", "rating": "good", "reviewed_at": "2026-12-24T10:40:00Z", "due_at": "2026-12-25T10:40:00Z", "interval_days": 1}}
 ```
 
-- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
-  `409 idempotency_key_reused`; `422 validation_error`; `500 internal_error`.
+- **Scheduling:** quality below 3 resets the consecutive successful repetition sequence and schedules the next review after 1 day. The first successful repetition schedules 1 day, the second schedules 6 days, and later successful repetitions use the previous interval multiplied by the current ease factor, rounded half up to a whole day. The ease factor uses the SM-2 adjustment formula and never goes below 1.30, with 2 decimal places. Timestamps are UTC.
+- The response does not include `ease_factor`, repetition counts, `user_id`, or the internal idempotency key.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`; `409 idempotency_key_reused`; `422 validation_error` for an invalid rating, missing/malformed `Idempotency-Key`, or unknown fields; `500 internal_error`.
 
 ## 10. Learning progress and revision planner
 
