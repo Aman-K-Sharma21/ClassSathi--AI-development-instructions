@@ -1,7 +1,8 @@
 # ClassSathi REST API Contract
 
-**Status:** the Phase 1 application health endpoint is implemented; remaining
-endpoints are the proposed frontend/backend contract. **Base path:** `/api/v1`.
+**Status:** health, authentication, subjects, lectures, and lecture audio upload
+are implemented; other endpoints remain the proposed frontend/backend contract.
+**Base path:** `/api/v1`.
 **Transport:** HTTPS in deployment. JSON uses UTF-8. Upload requests use
 `multipart/form-data`.
 
@@ -35,17 +36,28 @@ endpoints are the proposed frontend/backend contract. **Base path:** `/api/v1`.
 - Access JWT lifetime is 15 minutes (documented MVP default, to be confirmed in
   deployment configuration). The token is
   returned in JSON as `access_token`; the frontend should keep it in memory.
-- Login/register/refresh set an opaque rotating refresh cookie named
+- Registration requires a 15-128 character password. Spaces and Unicode are
+  allowed; no uppercase, lowercase, number, or symbol composition rules apply.
+- Login/register/refresh set a rotating refresh-JWT cookie named
   `classsathi_refresh` (`HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth`;
-  `Max-Age=2592000`, 30-day absolute expiry). They also set a random readable
-  `classsathi_csrf` cookie (`Secure; SameSite=Lax; Path=/`). Refresh and logout
-  send `X-CSRF-Token` matching that CSRF cookie. Local HTTP may disable
-  `Secure` only in development configuration.
+  30-day absolute expiry). The cookie's `Max-Age` is the remaining family
+  lifetime; rotation does not extend the absolute expiry. Cookie attributes are
+  configured by `COOKIE_SECURE`, `COOKIE_SAMESITE`, `COOKIE_DOMAIN`, and
+  `COOKIE_PATH`. Local HTTP uses `COOKIE_SECURE=false`; production requires it
+  to be true, and `SameSite=None` always requires Secure.
+- Login/register/refresh also set a readable `classsathi_csrf` cookie and
+  return the same unpredictable CSRF value as `csrf_token` in the JSON response.
+  This value is not an authentication credential. Refresh and cookie-backed
+  logout require it in `X-CSRF-Token` (configurable with `CSRF_HEADER_NAME`);
+  comparisons are constant-time. The CSRF cookie uses the configured
+  `CSRF_COOKIE_NAME` and `CSRF_COOKIE_PATH`.
 - The frontend stores access JWTs only in memory, never persistent
   `localStorage`. For login/register/refresh/logout, send browser credentials
   (`credentials: "include"`); send the access JWT as a bearer token on private
-  resource requests. Refresh rotates and invalidates the previous credential;
-  logout revokes the active refresh session.
+  resource requests. Use `fetch(url, {credentials: "include"})` or Axios
+  `{withCredentials: true}`. Refresh rotates and invalidates the previous
+  credential; reuse of a rotated/revoked token revokes its active family.
+  Logout revokes the presented session and clears both cookies.
 - Configure CORS with an explicit origin allowlist and credentials only for
   those origins; never combine credentialed CORS with wildcard origins.
   Cross-site hosting uses `SameSite=None; Secure` plus the same CSRF check.
@@ -123,15 +135,18 @@ frontend API endpoints and are not implemented by the MVP API.
 
 `timezone` is an optional IANA timezone; if omitted, the account defaults to
 `UTC`.
+Registration automatically signs the new user in and creates the initial
+refresh-token family.
 
 - **201 response** (also sets refresh and CSRF cookies):
 
 ```json
-{"data": {"user": {"id": "8b6c1cab-5f8e-4ab8-9d26-e659507c82c2", "email": "sam@example.edu", "display_name": "Sam", "timezone": "Asia/Kolkata"}, "access_token": "eyJ...", "token_type": "bearer", "expires_in": 900}}
+{"data": {"user": {"id": "8b6c1cab-5f8e-4ab8-9d26-e659507c82c2", "email": "sam@example.edu", "display_name": "Sam", "timezone": "Asia/Kolkata"}, "access_token": "eyJ...", "token_type": "bearer", "expires_in": 900, "csrf_token": "random-csrf-value"}}
 ```
 
 - **Errors/statuses:** `409 email_already_registered`; `422 validation_error`;
-  `429 rate_limited`; `500 internal_error`.
+  `500 internal_error`. Validation error details never include submitted
+  passwords or tokens.
 
 #### `POST /api/v1/auth/login`
 
@@ -146,11 +161,11 @@ frontend API endpoints and are not implemented by the MVP API.
 - **200 response** (sets refresh and CSRF cookies; same shape as register):
 
 ```json
-{"data": {"user": {"id": "8b6c1cab-5f8e-4ab8-9d26-e659507c82c2", "email": "sam@example.edu", "display_name": "Sam", "timezone": "Asia/Kolkata"}, "access_token": "eyJ...", "token_type": "bearer", "expires_in": 900}}
+{"data": {"user": {"id": "8b6c1cab-5f8e-4ab8-9d26-e659507c82c2", "email": "sam@example.edu", "display_name": "Sam", "timezone": "Asia/Kolkata"}, "access_token": "eyJ...", "token_type": "bearer", "expires_in": 900, "csrf_token": "random-csrf-value"}}
 ```
 
 - **Errors/statuses:** `401 invalid_credentials` (same message for unknown
-  email/wrong password); `422 validation_error`; `429 rate_limited`;
+  email/wrong password or inactive account); `422 validation_error`;
   `500 internal_error`.
 
 #### `POST /api/v1/auth/refresh`
@@ -162,27 +177,29 @@ frontend API endpoints and are not implemented by the MVP API.
 - **200 response** (rotates refresh/CSRF cookies):
 
 ```json
-{"data": {"access_token": "eyJ...", "token_type": "bearer", "expires_in": 900}}
+{"data": {"access_token": "eyJ...", "token_type": "bearer", "expires_in": 900, "csrf_token": "new-random-csrf-value"}}
 ```
 
-- **Errors/statuses:** `401 invalid_refresh_session`; `403 csrf_failed`;
-  `429 rate_limited`; `500 internal_error`.
+- **Errors/statuses:** `401 invalid_refresh_session` (including expired,
+  invalid, or reused refresh tokens); `403 csrf_failed`; `500 internal_error`.
+  Reuse revokes all still-active sessions in the token family before returning
+  the error.
 
 #### `POST /api/v1/auth/logout`
 
 - **Purpose/auth:** revoke the presented refresh session and clear cookies;
-  refresh cookie and valid CSRF header required; bearer token is not required.
+  when a refresh cookie is present, a valid CSRF header is required; a bearer
+  token is not required. Missing, expired, or already-revoked sessions are
+  handled idempotently.
 - **Path/query/body:** none.
 - **Request JSON:** none.
 - **204 response:** no body; clears refresh and CSRF cookies.
-- **Errors/statuses:** `401 authentication_required` or
-  `invalid_refresh_session`; `403 csrf_failed`; `500 internal_error`.
+- **Errors/statuses:** `403 csrf_failed`; `500 internal_error`.
 
-## 3. Users
+#### `GET /api/v1/auth/me`
 
-#### `GET /api/v1/users/me`
-
-- **Purpose/auth:** read the authenticated user's profile; bearer required.
+- **Purpose/auth:** return the authenticated user's safe profile; access bearer
+  token required. Refresh cookies are not accepted for authorization.
 - **Path/query/body:** none.
 - **Request JSON:** none.
 - **200 response:**
@@ -191,8 +208,10 @@ frontend API endpoints and are not implemented by the MVP API.
 {"data": {"id": "8b6c1cab-5f8e-4ab8-9d26-e659507c82c2", "email": "sam@example.edu", "display_name": "Sam", "timezone": "Asia/Kolkata", "created_at": "2026-12-24T10:00:00Z"}}
 ```
 
-- **Errors/statuses:** `401 authentication_required`/`invalid_token`;
-  `404 user_not_found`; `500 internal_error`.
+- **Errors/statuses:** `401 authentication_required` for a missing token;
+  `401 invalid_token` for an invalid/expired token or missing/inactive account.
+
+## 3. Users
 
 #### `PATCH /api/v1/users/me`
 
@@ -215,6 +234,14 @@ frontend API endpoints and are not implemented by the MVP API.
   changes use separate future flows and are not accepted here.
 
 ## 4. Subjects
+
+Subject names are trimmed and must contain 1-120 characters. Optional
+descriptions are limited to 5,000 characters and colors to 16 characters;
+blank descriptions and colors are normalized to `null`. Names are unique per
+user according to the database constraint; case sensitivity depends on the
+configured database collation. `PATCH` requires at least one field, does not
+accept a null name, and accepts `null` for `description` or `color` to clear
+those values.
 
 #### `GET /api/v1/subjects`
 
@@ -298,6 +325,16 @@ frontend API endpoints and are not implemented by the MVP API.
 
 ## 5. Lectures, upload, transcription, and processing
 
+Lecture titles are trimmed and must contain 1-200 characters. Optional
+descriptions are limited to 5,000 characters; blank descriptions are normalized
+to `null`. `recorded_at`, when provided, must be a timezone-aware UTC
+timestamp. Create and update requests reject unknown fields. Updates accept only
+`title`, `description`, and `recorded_at`; `title` cannot be null, while
+`description` and `recorded_at` may be set to `null`. Empty PATCH requests are
+invalid. Metadata updates return `409 lecture_processing` while processing is
+`queued`, `transcribing`, `generating_notes`, or `indexing`. Subject association
+and processing/storage fields are read-only through these endpoints.
+
 #### `GET /api/v1/subjects/{subject_id}/lectures`
 
 - **Purpose/auth:** list lectures in an owned subject; bearer required.
@@ -310,7 +347,8 @@ frontend API endpoints and are not implemented by the MVP API.
 ```
 
 - **Errors/statuses:** `401 authentication_required`; `404 not_found` for
-  unowned subject; `422 validation_error`; `500 internal_error`.
+  missing or unowned subject; `422 validation_error` for pagination;
+  `500 internal_error`.
 
 #### `POST /api/v1/subjects/{subject_id}/lectures`
 
@@ -322,14 +360,17 @@ frontend API endpoints and are not implemented by the MVP API.
 {"title": "Cell structure", "description": "Week 1", "recorded_at": "2026-12-23T09:00:00Z"}
 ```
 
+- **Validation:** `title` is required; `description` and `recorded_at` are
+  optional. The `subject_id` is taken from the path and must belong to the
+  authenticated user.
 - **201 response:**
 
 ```json
 {"data": {"id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "title": "Cell structure", "description": "Week 1", "recorded_at": "2026-12-23T09:00:00Z", "processing_status": "awaiting_upload", "created_at": "2026-12-24T10:05:00Z", "updated_at": "2026-12-24T10:05:00Z"}}
 ```
 
-- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
-  `422 validation_error`; `500 internal_error`.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for a
+  missing or unowned subject; `422 validation_error`; `500 internal_error`.
 
 #### `GET /api/v1/lectures/{lecture_id}`
 
@@ -355,6 +396,8 @@ frontend API endpoints and are not implemented by the MVP API.
 {"title": "Cell structure and function", "description": "Week 1 recording", "recorded_at": null}
 ```
 
+- **Validation:** accepts only the documented metadata fields; `subject_id`,
+  processing state, and storage fields cannot be changed.
 - **200 response:**
 
 ```json
@@ -362,8 +405,8 @@ frontend API endpoints and are not implemented by the MVP API.
 ```
 
 - **Errors/statuses:** `401 authentication_required`; `404 not_found`;
-  `409 lecture_processing` if a field cannot be changed during active processing;
-  `422 validation_error`; `500 internal_error`.
+  `409 lecture_processing` during active processing; `422 validation_error`;
+  `500 internal_error`.
 
 #### `DELETE /api/v1/lectures/{lecture_id}`
 
@@ -374,26 +417,36 @@ frontend API endpoints and are not implemented by the MVP API.
 - **204 response:** no body.
 - **Errors/statuses:** `401 authentication_required`; `404 not_found`;
   `503 storage_unavailable` if audio cleanup fails (the lecture and derived
-  records remain); `500 internal_error`.
+  records remain and deletion can be retried); `500 internal_error`. Deletion
+  cascades lecture-derived data; optional revision-task lecture references are
+  set to `null`.
 
 #### `POST /api/v1/lectures/{lecture_id}/audio`
 
 - **Purpose/auth:** upload/replace audio for owned lecture; bearer required.
 - **Path:** `lecture_id` UUID. **Query:** none.
-- **Request:** multipart form field `file` (one audio file). The server checks
-  the extension against its allowlist and verifies detected actual content
-  type matches it. Maximum size is 100,000,000 bytes (100 MB, decimal). The
-  server also enforces its configurable maximum recording duration. Exact
-  accepted extension/content-type pairs and duration value are deployment
-  settings and must be provided to the frontend before release.
-- **Request JSON:** not used; example multipart metadata:
-  `file=@lecture-01.mp3`.
+- **Request:** multipart form field `file` (one audio file), and optional
+  `language` field (`en`, `hi`, or `as`). Omit it for provider auto-detection.
+  The selection is stored with the processing version and preserved on worker
+  retries. Accepted
+  extensions are `.mp3`, `.wav`, `.m4a`, and `.webm`, with matching audio MIME
+  types (`audio/mpeg`, `audio/wav`/`audio/x-wav`, `audio/mp4`/`audio/x-m4a`,
+  and `audio/webm`). Deployments may configure a subset. The server enforces
+  the 100,000,000-byte maximum while streaming and validates the container
+  signature and audio stream. `ffprobe` must be available on the server for
+  stream verification and duration metadata. The configurable duration limit
+  defaults to 7,200 seconds in development; production must set and approve its
+  own maximum.
+- **Request JSON:** not used. Example:
+  `curl -X POST /api/v1/lectures/{lecture_id}/audio -H "Authorization: Bearer <token>" -F "file=@lecture-01.mp3" -F "language=as"`.
 - **202 response:**
 
 ```json
-{"data": {"lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "processing_status": "queued", "processing_stage": "queued", "processing_attempt": 0, "status_url": "/api/v1/lectures/627b3195-ec09-4c7a-8dcb-899422968b6d/processing"}}
+{"data": {"lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "audio": {"display_name": "lecture-audio.mp3", "content_type": "audio/mpeg", "size_bytes": 8421, "duration_seconds": 12, "uploaded_at": "2026-12-23T09:00:00Z"}, "processing_status": "queued", "processing_stage": "queued", "processing_attempt": 0, "status_url": "/api/v1/lectures/627b3195-ec09-4c7a-8dcb-899422968b6d/processing"}}
 ```
 
+- The response exposes no object key or local path. Upload acknowledgment only
+  queues the lecture; it does not perform transcription or notes generation.
 - **Errors/statuses:** `401 authentication_required`; `404 not_found`;
   `409 processing_in_progress`; `413 payload_too_large`;
   `415 unsupported_media_type`; `422 validation_error`; `429 rate_limited`;
@@ -408,7 +461,7 @@ frontend API endpoints and are not implemented by the MVP API.
 - **200 response:**
 
 ```json
-{"data": {"lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "processing_status": "generating_notes", "processing_stage": "generating_notes", "processing_attempt": 1, "processing_updated_at": "2026-12-24T10:10:00Z", "error": null}}
+{"data": {"lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "processing_status": "transcribing", "processing_stage": "transcribing", "processing_attempt": 1, "processing_updated_at": "2026-12-24T10:10:00Z", "error": null}}
 ```
 
 - **Errors/statuses:** `401 authentication_required`; `404 not_found`;
@@ -421,17 +474,60 @@ frontend API endpoints and are not implemented by the MVP API.
   `generating_notes`, `indexing`, `ready`, or `failed`. The frontend polls
   until `ready` or `failed`; use bounded backoff and do not infer completion
   from elapsed time.
+- In the current transcription-only phase, `ready` means a transcript was
+  committed successfully. Notes generation and indexing are not implemented.
+- Transcription providers are disabled by default. Groq
+  (`whisper-large-v3-turbo`) is the primary provider; Cloudflare Workers AI
+  (`@cf/openai/whisper-large-v3-turbo`) is the optional backup. External
+  requests require provider enablement, credentials, explicit free-tier
+  confirmation, a positive application budget, and
+  `TRANSCRIPTION_EXTERNAL_PROCESSING_ENABLED=true`. Missing Cloudflare
+  credentials do not prevent Groq-only operation. The worker returns a lecture
+  to `queued` or marks it `failed` according to safe failure/retry policy; the
+  public status endpoint does not expose credentials, provider response
+  bodies, or internal diagnostic text.
+- Automatic routing uses the configured Groq/Cloudflare order and only falls
+  back for safe rejections, rate/quota exhaustion, supported oversize inputs,
+  or empty valid responses. Authentication failures, invalid media, ownership
+  or database failures, and uncertain provider submissions do not fall back.
+  Manual mode uses one environment-configured provider only. Restart the worker
+  after changing provider settings; queued lecture versions remain intact.
+- The upload language is preserved; providers are called in transcription
+  mode only, with no automatic translation. Empty results are never persisted
+  as transcript text. The provider usage ledger records estimated usage
+  separately from provider-reported actual usage, and UTC daily budgets and
+  atomic reservations apply before requests. Groq's organization-level limits
+  vary by account; ClassSathi does not assert exact provider quota remaining.
+- Requests with ambiguous outcomes are not automatically retried or sent to
+  the backup. Their status is failed for operator review; the existing
+  student retry endpoint rejects these outcomes to prevent blind duplicate
+  submissions. No provider switch or quota-management endpoint is exposed.
+- Audio is sent to external services only when the global external-processing
+  setting is enabled. This phase does not implement per-student consent
+  capture; obtain and document appropriate consent before enabling external
+  processing. Never put audio on public URLs.
 
 #### `POST /api/v1/lectures/{lecture_id}/processing/retry`
 
-- **Purpose/auth:** retry an eligible failed processing run; bearer required.
+- **Purpose/auth:** queue a new transcription version for an owned failed
+  lecture; bearer required.
 - **Path:** `lecture_id` UUID.
 - **Request JSON:** `{}`.
-- **202 response:** same shape as audio upload, with `processing_status:
-  "queued"`.
+- **202 response:**
+
+```json
+{"data": {"lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "processing_status": "queued", "processing_stage": "queued", "processing_attempt": 0, "processing_updated_at": "2026-12-24T10:10:00Z", "error": null}}
+```
+
+- The request is accepted only for an owned failed lecture with an existing
+  private audio object, and is subject to the configured retry cooldown. A
+  retry increments `processing_version`; previous transcript versions are
+  preserved. A failed request with an uncertain provider outcome is not
+  eligible for this endpoint because provider status cannot be verified.
 - **Errors/statuses:** `401 authentication_required`; `404 not_found`;
-  `409 processing_not_retryable` when not failed or retry limit reached;
-  `429 rate_limited`; `500 internal_error`.
+  `409 processing_not_retryable` when the lecture is not failed, has no
+  retrievable audio, or is still in cooldown; `503 storage_unavailable`;
+  `500 internal_error`.
 
 #### `GET /api/v1/lectures/{lecture_id}/transcript`
 
@@ -1032,7 +1128,7 @@ literal path is not parsed as an ID.
 | 409 | operation-specific conflict | Refresh state or ask user to resolve; do not blindly retry. |
 | 413 | `payload_too_large`, `audio_duration_limit_exceeded` | Ask user to select smaller/shorter audio. |
 | 415 | `unsupported_media_type` | Ask user to choose supported audio type. |
-| 422 | `validation_error` | Display field-level details. |
+| 422 | `validation_error`, `extension_content_type_mismatch` | Display field-level details and ask the student to check the selected audio file. |
 | 429 | `rate_limited`, `quota_exceeded` | Respect `Retry-After` if present; back off or show quota reset time. |
 | 502 | `provider_invalid_response` | Do not display malformed model output; report the request ID. |
 | 500 | `internal_error` | Show request ID; retry only idempotent operations. |
@@ -1044,10 +1140,11 @@ apply uniformly to every resource, including resources returned by AI workflows.
 
 ## 13. Human approval required before release
 
-Confirm minimum password rules, email verification/reset flows, exact cookie
-domain/SameSite/CSRF deployment, CORS origins, accepted upload types and
-maximum duration (the 100 MB size limit and retain-until-lecture-deletion policy
-are approved), rate limits, non-audio/account/provider retention, provider error
+Confirm email verification/reset flows, brute-force/rate-limit policy, exact
+production cookie domain/SameSite/CSRF deployment, CORS origins, production
+maximum audio duration (the supported extension/MIME pairs, 100 MB size limit,
+and retain-until-lecture-deletion policy are approved), rate limits,
+non-audio/account/provider retention, provider error
 semantics, usage quotas, and whether generated resources are editable. Until
 configured, examples are contract proposals, not evidence that these services
 or limits are live.

@@ -7,9 +7,10 @@ microservice system. The frontend calls a versioned FastAPI REST API. The API
 authenticates the user, applies ownership rules, validates requests, and
 coordinates SQLAlchemy services. MySQL with InnoDB and `utf8mb4` is the primary
 relational database; SQLite is an optional lightweight testing alternative. A
-worker handles audio transcription, AI generation, and indexing outside the
-request-response path. Provider and storage integrations remain behind
-interfaces so a vendor can be selected without changing route contracts.
+separate polling worker handles the transcription stage outside API requests.
+Notes generation and indexing remain future stages. Provider and storage
+integrations remain behind interfaces so a vendor can be selected without
+changing route contracts.
 
 ```mermaid
 flowchart LR
@@ -19,10 +20,10 @@ flowchart LR
     SVC --> DB[(MySQL / InnoDB / utf8mb4)]
     SVC --> STORE[Private file storage adapter]
     SVC --> JOBS[Queued lecture state]
-    WORKER[Lecture worker process] --> JOBS
+    WORKER[Lecture polling worker] --> JOBS
     WORKER --> STORE
-    WORKER --> STT[Whisper-compatible STT adapter]
-    WORKER --> AI[AI provider adapter]
+    WORKER --> STT[TranscriptionProvider interface]
+    WORKER -. future notes/indexing .-> AI[AI provider adapter]
     WORKER --> DB
     SVC --> RET[RAG retrieval service]
     RET --> VEC[Retrieval store interface]
@@ -48,7 +49,7 @@ is a future option requiring approval (see
 | `backend/app/routes/` | HTTP concerns: paths, auth dependencies, parsing, status codes, schema selection, and service invocation. |
 | `backend/app/services/` | Use cases and business rules: ownership-aware CRUD, scoring, retrieval, generation orchestration, revision planning, and analytics. |
 | `backend/app/core/` | Cross-cutting security, authentication/authorization dependencies, and consistent exception types/handlers. |
-| `backend/app/workers/` | Durable-background-work entry points and stage orchestration. `lecture_processor.py` must be safe to retry and must persist stage/failure state. |
+| `backend/app/workers/` | Separate polling-worker entry point and stage orchestration. `lecture_processor.py` claims work with conditional DB updates and persists retry/failure state; this MVP is not a durable exactly-once queue. |
 | `backend/app/prompts/` | Version-controlled `notes.txt`, `quiz.txt`, `flashcards.txt`, and `explanation.txt` templates. Include output constraints and grounding rules; prompts are not security controls. |
 | `backend/app/utils/` | Small, stateless shared helpers only. Do not put domain rules or provider-specific behavior here. |
 | `backend/migrations/` | Alembic revision scripts and migration environment; schema changes are versioned, never applied ad hoc in production. |
@@ -98,10 +99,10 @@ the operation.
    scopes all resource queries, and performs database work through a
    transaction/session.
 6. External operations use bounded timeouts and provider/storage interfaces.
-   The lecture pipeline and notes regeneration are queued and return `202
-   Accepted`; the MVP's small quiz and flashcard generation calls are bounded
-   synchronous requests. The frontend polls only operations with a documented
-   status resource.
+   Audio upload queues lecture transcription and returns `202 Accepted`;
+   notes generation/indexing are not yet implemented. The MVP's small quiz and
+   flashcard generation calls are bounded synchronous requests. The frontend
+   polls only operations with a documented status resource.
 7. Pydantic response schemas serialize the result. A centralized handler maps
    expected domain/provider errors to safe public errors and logs unexpected
    failures with the request ID.
@@ -143,24 +144,34 @@ composite owner-aware constraints add defense in depth. See
 
 ## 5. Authentication lifecycle
 
-1. Registration normalizes the email, validates password policy, hashes the
-   password with Argon2, and stores only the hash.
+1. Registration normalizes the email, enforces the approved 15-128 character
+   password policy (spaces and Unicode allowed; no composition rules), hashes
+   the password with Argon2, and stores only the hash.
 2. Login verifies the hash using a constant-time password-hash verifier. The
-   backend issues a 15-minute access JWT and an opaque refresh credential with
-   a proposed 30-day absolute expiry, associated with a revocable
-   `user_sessions` row.
+   backend issues a 15-minute access JWT and a type-separated refresh JWT with
+   a configured 30-day expiry, associated with a revocable `user_sessions` row.
+   Persist only the refresh JWT's hash, its unique `jti`, and its rotation-family
+   metadata.
 3. Protected routes validate signature, algorithm, issuer, audience, expiry,
-   token purpose, subject, and active account/session state. Do not trust
-   unverified claims for ownership.
-4. Refresh rotates the credential atomically, invalidates the previous
-   credential, and never extends beyond the absolute expiry. Logout revokes the
-   current session; password change/deactivation revokes all sessions.
+   token purpose, subject, and active account state. Do not trust unverified
+   claims for ownership. Access JWTs are not checked against a denylist, so a
+   previously issued access token can remain valid for up to 15 minutes after
+   its refresh session is revoked.
+4. Refresh locks the presented session row with `SELECT ... FOR UPDATE`,
+   verifies the stored SHA-256 token hash, then creates its successor and marks
+   the old row used/revoked in one transaction. Refresh JWT expiry never
+   extends beyond the family's absolute expiry. A rotated/revoked token replay
+   revokes the active family in a committed transaction before returning an
+   authentication error. Logout revokes the presented session; logout with no
+   usable session is idempotent.
 5. The frontend keeps the access token in memory, never persistent
-   `localStorage`, and never receives signing secrets. Store the refresh
-   credential in an HttpOnly, Secure, SameSite cookie; protect refresh/logout
-   with CSRF validation. Configure CORS with an explicit origin allowlist and
-   credentials only for approved origins; never use wildcard origins with
-   credentials. Exact production origins/domain remain environment decisions.
+   `localStorage`, and never receives signing secrets. Store the refresh JWT in
+   a configurable HttpOnly, Secure, SameSite cookie; expose a separate random
+   CSRF value in both a readable cookie and auth response JSON, and require the
+   matching configured header for refresh/logout. Send credentialed requests
+   from the frontend and configure CORS with explicit origins only; never use
+   wildcard origins with credentials. Production requires Secure cookies and
+   explicit CORS origins; `SameSite=None` requires Secure.
 
 JWTs are not a substitute for DB-backed revocation. Cookie names, lifetimes,
 headers, and response shapes are specified in the API contract.
@@ -181,12 +192,32 @@ updates `processing_status`, stage timestamps, attempt count, and a
 sanitized failure code. The worker must not hold a DB transaction open while
 waiting on external APIs. Retry only transient failures with bounded
 exponential backoff; permanently invalid media fails without endless retries.
-An authenticated retry endpoint resets only eligible failed work. Keep audio
-until its owner deletes the lecture; no automatic age-based deletion is allowed.
+Before an external provider request, the worker durably marks the submission
+as started. If the worker becomes stale with that marker still present, it
+fails the lecture as outcome-uncertain rather than resubmitting it. An
+authenticated retry endpoint rejects uncertain outcomes because neither
+provider offers a status lookup for these direct requests. Keep audio until its
+owner deletes the lecture; no automatic age-based deletion is allowed.
 
 Local development stores private files below `backend/uploads/`. The same
 storage interface supports a private production object store; vendor selection
 is deferred until integration. Never derive paths from uploaded filenames.
+The local adapter stores unpredictable UUID-named objects under owner/lecture
+partitions, streams into a private temporary file, validates size and signatures,
+then atomically promotes it. Object keys are owner/lecture scoped and path
+containment is checked on every operation; no static public route serves the
+uploads directory. `ffprobe` must be installed on the API host to verify an
+audio stream and read duration metadata. If it cannot run, the upload fails
+closed with a storage/inspection error; codec-level validity is limited to
+what `ffprobe` can establish.
+
+When replacing an audio file, the API commits the new object metadata before
+deleting the previous object. A failed database update removes the new object;
+failed cleanup is logged and recorded as a private orphan manifest below the
+storage root for later cleanup. The development duration default is 7,200
+seconds and is provisional; production must configure an approved limit.
+Uploads are acknowledged as `queued`; this endpoint does not implement
+transcription or note generation.
 
 Lecture deletion verifies ownership, requests idempotent deletion of the
 private audio object through the storage interface, and removes transcript,
@@ -204,31 +235,96 @@ stateDiagram-v2
     [*] --> awaiting_upload
     awaiting_upload --> queued: upload accepted
     queued --> transcribing: worker claims
-    transcribing --> generating_notes: transcript validated
-    generating_notes --> indexing: notes validated
-    indexing --> ready: chunks stored
+    transcribing --> ready: transcript committed
+    transcribing --> queued: retryable failure with budget remaining
     queued --> failed: unrecoverable input
-    transcribing --> failed: exhausted retries
-    generating_notes --> failed: invalid output / exhausted retries
-    indexing --> failed: exhausted retries
+    transcribing --> failed: terminal error or exhausted retries
     failed --> queued: authorized retry
 ```
 
 The public state vocabulary is `awaiting_upload`, `queued`, `transcribing`,
 `generating_notes`, `indexing`, `ready`, and `failed`. Internal substeps may
-change, but API enum values require versioned documentation updates.
+change, but API enum values require versioned documentation updates. In Phase
+7A, `ready` means the transcript is committed; it does not mean notes or search
+indexing are complete. Those stages are not implemented.
 
 ## 7. Transcription workflow
 
-The worker loads the private object via the storage adapter, checks that the
-lecture still exists and is owned by the initiating account, and sends audio to
-the selected Whisper-compatible adapter with a bounded timeout. The adapter
-normalizes provider output into transcript text and timestamped segments. The
-service validates duration, language, segment ordering, and output size before
-persisting `transcripts`; provider raw payloads are not stored by default.
-Transient network/rate-limit failures can retry; invalid media, policy errors,
-or exhausted retries transition to `failed` with a safe code and request/job
-correlation. Do not claim a transcript exists until its transaction commits.
+`services/transcription.py` defines the provider-neutral async
+`TranscriptionProvider` protocol, normalized result/segment types, bounded
+result validation, and sanitized error classes. `GroqTranscriptionProvider`
+uses the official Groq SDK and `whisper-large-v3-turbo` as the primary option.
+`CloudflareWhisperProvider` uses the Workers AI direct REST endpoint with
+`@cf/openai/whisper-large-v3-turbo` as the backup. The development/test mock
+remains explicit and never derives a transcript from speech.
+
+Run the worker separately from the API with
+`python -m app.workers.lecture_processor` from `backend/`. It polls the
+`lectures` table every configured interval, atomically changes one eligible
+`queued` row to `transcribing`, resolves the lecture owner through its subject,
+and obtains the audio only through the owner/lecture-scoped private storage
+adapter. Provider calls have a timeout. Successful transcript data, provider
+identifier, version, and `ready` status commit in one DB transaction. The
+existing `(lecture_id, processing_version)` unique constraint plus conditional
+state updates protect retries from duplicate persistence; prior versions are
+preserved. Upload accepts optional `language=en|hi|as`; omission requests
+provider language detection. The selection is stored on the lecture processing
+version and survives worker retries. Both providers receive `transcribe`, not
+translation requests, and transcript Unicode is kept as returned.
+
+Automatic routing tries the configured primary, then the configured backup
+only after a safe pre-processing rejection, rate/quota exhaustion, a supported
+file-size rejection, or a valid empty response. Invalid media,
+authentication/permission failures, database errors, and uncertain submissions
+do not trigger fallback. Manual mode uses exactly its configured provider.
+Provider availability requires the explicit enable flag, credentials,
+free-tier confirmation, application budget, and the external-processing gate.
+All new provider settings default to disabled. A worker restart is required
+after environment changes; existing queued lecture versions are retained.
+
+Groq rate-limit headers are persisted as minimized metadata when available.
+The internal UTC ledger reserves per-student audio seconds and
+provider/application usage before requests, then releases only confirmed
+pre-processing rejections. Timeouts, malformed replies, and stale submissions
+remain reserved/consumed conservatively and are never retried automatically.
+Groq limits are organization-specific; the app does not claim exact remaining
+provider quota. The app's Groq daily audio budget is an internal ceiling, not
+proof that an account is on a free plan.
+
+The Cloudflare app neuron budget defaults to 8,000/day with a configurable
+safety margin below the currently published 10,000/day free allocation;
+actual shared-account capacity may be lower. At the published 46.63
+neurons/audio-minute rate, reservations are rounded up. The application never
+upgrades billing. Cloudflare's documented direct-request body maximum is not
+specified for this model, so ClassSathi applies a conservative local 8 MB JSON
+body cap and chunks to a smaller audio payload. The 10 MB Batch API limit is
+not treated as the direct-inference limit. Batch is not used: it is
+asynchronous/stateful, supports request-ID retrieval, and may retain input
+while queued.
+
+When an input exceeds a provider's local size threshold, `ffmpeg` converts it
+to ordered 16 kHz mono MP3 chunks, each at most five minutes, with a one-second
+overlap. Exact text overlap is removed at boundaries and segments are shifted
+to original-recording timestamps. Temporary chunks live under private
+`backend/uploads/.transcription-work/` and are cleaned after processing.
+Missing `ffmpeg`, failed preparation, or any failed chunk is surfaced; audio
+is never silently truncated. The worker host requires both `ffprobe` for
+upload validation and `ffmpeg` for oversize chunking.
+
+External transcription sends student audio to Groq or Cloudflare. This phase
+does not add per-student consent storage or a frontend consent screen; keep
+`TRANSCRIPTION_EXTERNAL_PROCESSING_ENABLED=false` until the product has
+obtained and documented appropriate user consent and privacy/legal review.
+Cloudflare documents zero retention for standard non-stateful inference and
+separate retention behavior for stateful features and operational metadata.
+Groq retention terms must be reviewed for the deployed account; neither
+provider's model designation alone establishes zero retention for the entire
+service. Do not log transcript content or expose public audio URLs.
+
+Live requests are never part of ordinary pytest. They require both
+`RUN_LIVE_TRANSCRIPTION_TESTS=true` and
+`TRANSCRIPTION_EXTERNAL_PROCESSING_ENABLED=true`, non-sensitive samples, and
+usage estimates before a request.
 
 ## 8. Notes and summaries workflow
 

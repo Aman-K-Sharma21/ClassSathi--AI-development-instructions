@@ -24,7 +24,7 @@ and deployment details that must be resolved at the roadmap phase gates.
 | Authentication | Short-lived JWT access plus securely managed rotating refresh sessions; Argon2 passwords | Approved. Browser access tokens remain in memory, not persistent localStorage. |
 | Tests | Pytest | Approved; include service, API, database integration, ownership, failure, and provider-adapter tests. |
 | AI integration | Provider-neutral LLM and embedding interfaces | Approved. Actual vendors are selected before implementing their integrations; none is configured here. |
-| Speech-to-text | Provider-neutral Whisper-compatible interface | Approved. Actual vendor is selected before implementing the integration; none is configured here. |
+| Speech-to-text | Provider-neutral `TranscriptionProvider` protocol | Approved. The interface and MVP worker do not select or configure a speech-recognition vendor. |
 | Retrieval storage | Provider-neutral retrieval interface | No vector database or search product is selected. Choose a separate vector database or search solution during AI/RAG implementation; keep retrieval independent of MySQL and SQLite. |
 | Development file storage | Private local storage | Approved for development. Keep access behind a storage interface for private production object storage. |
 
@@ -47,17 +47,60 @@ blueprint.
 
 ## 3. Transcription integration strategy
 
-`services/transcription.py` defines a provider-neutral Whisper-compatible
-adapter boundary. The adapter returns normalized text, language, and timestamped
-segments. The worker applies bounded timeouts, retry limits, output size checks,
-and safe failure codes. Store only normalized transcript data by default; do
-not persist raw provider responses unless an approved debugging/retention need
-exists.
+`services/transcription.py` defines the provider-neutral async
+`TranscriptionProvider` protocol and normalized result/segment types. Provider
+output is bounded and validated before persistence. The separate polling
+worker applies timeouts, retry limits, versioned transcript persistence, and
+safe failure codes. Approved production adapters are Groq
+`whisper-large-v3-turbo` primary and Cloudflare Workers AI
+`@cf/openai/whisper-large-v3-turbo` backup. Both are disabled by default. The
+development/test mock remains restricted to non-production and is explicitly
+not derived from speech. Store normalized transcript data only; do not persist
+raw provider responses.
 
-The vendor, region, retention/training terms, configurable maximum recording
-duration, accepted codecs/extensions, language expectations, pricing, and
-handling of recordings containing other people must be settled before the STT
-integration. No STT provider is currently configured or verified.
+The MVP worker is configured by `TRANSCRIPTION_TIMEOUT_SECONDS`,
+`TRANSCRIPTION_MAX_RETRIES`, `TRANSCRIPTION_RETRY_DELAY_SECONDS`,
+`WORKER_POLL_INTERVAL_SECONDS`, and `WORKER_STALE_JOB_SECONDS`. The stale-job
+threshold must exceed the provider timeout. The retry budget is per
+processing version; an authenticated retry starts a new version and preserves
+prior transcript rows.
+
+Provider order is configurable through
+`TRANSCRIPTION_ROUTING_MODE`, `TRANSCRIPTION_PRIMARY_PROVIDER`,
+`TRANSCRIPTION_BACKUP_PROVIDER`, and `TRANSCRIPTION_MANUAL_PROVIDER`. Automatic
+fallback is limited to safe pre-processing rejections, rate/quota exhaustion,
+provider-supported size rejection, and empty valid results. Authentication,
+invalid media, DB failures, and uncertain submissions never trigger fallback.
+Uncertain submissions are not retried by stale recovery or the student retry
+route. Environment changes require a worker restart; queued lecture versions
+are preserved.
+
+Only English (`en`), Hindi (`hi`), Assamese (`as`), and automatic language
+detection are offered by the upload API. Selected language is tied to the
+processing version. Providers are called for transcription only; no automatic
+translation is performed. Oversized input is chunked with FFmpeg in private
+temporary storage and cleaned after processing.
+
+Groq rate limits are organization-scoped and vary by account. Local daily
+budgets are safety ceilings, not provider quota estimates. Cloudflare uses a
+configurable neuron budget below its published 10,000/day free allocation,
+with an initial 8,000/day cap and safety margin. Both providers require
+explicit enablement, free-tier confirmation, credentials, and the external
+processing gate; paid fallback or billing upgrade is not implemented. Groq's
+actual billing eligibility must be verified by the account owner because the
+provider's public model page lists usage pricing and the API does not expose a
+free-plan attestation. Keep Groq disabled if its free status cannot be
+confirmed. Cloudflare's direct payload limit is not documented for this
+model; ClassSathi applies a conservative local body cap rather than claiming
+the 10 MB Batch limit is a direct-request limit.
+
+Cloudflare model documentation labels standard inference zero-retention, but
+stateful/batch retention and operational-metadata terms differ. Groq account
+data-retention terms, production maximum recording duration, codec
+compatibility, and handling of recordings containing other people must be
+reviewed before real student data is processed. Upload extensions/MIME pairs are
+`.mp3`/`audio/mpeg`, `.wav`/`audio/wav` or `audio/x-wav`,
+`.m4a`/`audio/mp4` or `audio/x-m4a`, and `.webm`/`audio/webm`.
 
 ## 4. Vector retrieval strategy
 
@@ -84,26 +127,40 @@ fallback.
   private object storage selected before deployment; no provider/bucket is
   selected. Never expose a public bucket or permanent public URL.
 - Store file metadata/object key in the DB, not large audio bytes. Enforce
-  extension, detected actual content type, size, and configured duration before
-  enqueueing. Maximum upload size is initially 100 MB.
+  extension/content-type pairing, actual signatures, size, and configured
+  duration before enqueueing. Supported extensions are `.mp3`, `.wav`, `.m4a`,
+  and `.webm`; upload size is capped at 100,000,000 bytes. `ffprobe` is required
+  by the API host for audio-stream verification and duration metadata. The
+  development duration default is 7,200 seconds, pending production approval.
 - Retain recordings until their owner deletes the associated lecture. Lecture
   deletion removes the audio object and all associated private derived data.
   Cleanup is idempotent and retryable; failed storage deletion must not be
   reported as successful or cascade away the object key needed for retry.
 - Production storage region, encryption, malware scanning, backup, object
-  deletion guarantees, accepted audio extensions, and maximum duration remain
-  to be configured/selected. No production storage integration is configured.
+  deletion guarantees, and production duration policy remain to be
+  configured/selected. No production storage integration is configured.
 
 ## 6. Authentication approach
 
 - Store Argon2 password hashes only. Keep JWT signing keys in deployment secret
   storage; validate issuer, audience, signature, expiry, and purpose.
+- Approved password policy: 15-128 characters; preserve spaces and Unicode; do
+  not require uppercase, lowercase, numeric, or special-symbol composition.
 - **Operational defaults in the API contract:** 15-minute bearer access JWT
-  kept in frontend memory; opaque high-entropy rotating refresh credential with
-  30-day absolute expiry stored only as a hash/fingerprint in `user_sessions`;
-  HttpOnly, Secure, SameSite refresh cookie; double-submit CSRF token for
-  refresh/logout. Each refresh invalidates the previous credential. Logout
-  revokes the current session; password change/deactivation revokes all.
+  kept in frontend memory; type-separated HS256 refresh JWT with 30-day expiry,
+  stored only as a hash with its unique `jti` and family/rotation metadata in
+  `user_sessions`; HttpOnly, Secure, SameSite refresh cookie; double-submit CSRF
+  token for refresh/logout. Each refresh invalidates the previous credential.
+  Logout revokes the current session; password change/deactivation revokes all.
+- Refresh rotation uses a row lock and retains the original session family's
+  30-day absolute expiry. Reuse of a rotated or revoked refresh JWT commits
+  revocation of the family's active sessions before returning an error.
+- Cookie defaults are `classsathi_refresh`, `classsathi_csrf`,
+  `COOKIE_SECURE=false`, `COOKIE_SAMESITE=lax`, and `/api/v1/auth` for the
+  refresh-cookie path. Production requires `COOKIE_SECURE=true` and explicit
+  CORS origins; `SameSite=None` cannot be used without Secure. A CSRF token is
+  returned separately from access credentials and mirrored in a readable
+  cookie/header double-submit check.
 - CORS must use an explicit configured origin allowlist and never wildcard
   origins with credentials. Frontend must not persist access tokens in
   `localStorage`; refresh credentials are never returned in ordinary JSON.
@@ -137,14 +194,22 @@ features shared by the tested subset.
 
 ## 8. Background processing approach
 
-**MVP decision:** the existing `workers/lecture_processor.py` runs as a separate
-worker process and claims lecture work from persisted `lectures.processing_status`
-fields. The API acknowledges accepted uploads and the frontend polls
-`GET /lectures/{id}/processing`. Use conditional state transitions and
-processing versions to avoid concurrent duplicate work; keep DB transactions
-short and make completed stages idempotent. Retry only bounded transient
-failures, persist a safe terminal failure, and allow explicit retry for eligible
-failures.
+**MVP decision:** `python -m app.workers.lecture_processor` runs as a separate
+polling process and claims lecture work from persisted
+`lectures.processing_status` fields. The API acknowledges accepted uploads and
+the frontend polls `GET /lectures/{id}/processing`; an owner can request a
+versioned retry for a failed lecture. Atomic conditional updates prevent
+simultaneous claims. Provider calls happen outside short DB transactions;
+transcript data and success status commit together. Retry only bounded
+transient failures, persist a safe terminal failure, and recover stale
+`transcribing` rows after a worker restart.
+
+This MVP provides bounded at-least-once attempts, not durable exactly-once
+execution: a worker can repeat a provider call after a crash. Transcript
+versioning and the unique `(lecture_id, processing_version)` constraint make
+persistence idempotent. Polling frequency, provider timeout, retry count,
+retry delay, and stale-job threshold are configurable. Graceful shutdown waits
+for an in-flight call to finish or time out.
 
 Do not add Redis/Celery or another broker before queue scale/coordination
 requirements are measured. If independent quiz/flashcard generation becomes
@@ -158,9 +223,11 @@ work. This distinction must be kept in the API contract.
 ## 9. Development versus deployment configuration
 
 - Local development uses MySQL for relational behavior; SQLite may be used for
-  lightweight tests. Private local uploads and fake/mock AI and STT adapters
-  are supported. `.env.example` contains names/placeholders only; real `.env`
-  files are ignored and never committed.
+  lightweight tests. Private local uploads and explicitly labeled fake/mock
+  adapters are supported. Transcription defaults to `unconfigured`; the mock
+  is limited to development/tests and never performs speech recognition.
+  `.env.example` contains names/placeholders only; real `.env` files are
+  ignored and never committed.
 - Deployment uses MySQL with InnoDB and `utf8mb4`, TLS, a private storage
   adapter, a production secret manager, explicit CORS origins, secure cookies,
   a separate API and worker process, migrations, monitoring, backups, and
@@ -186,10 +253,14 @@ and optional vector indexing. Provider rate limits, context size, latency,
 availability, and model behavior can affect user-visible workflows. Large
 recordings and repeated regeneration can make costs unpredictable.
 
-Persist minimized `ai_usage_events` for each LLM, embedding, and transcription
-operation: provider/model identifiers, operation, reported units, audio
-duration, outcome, and estimate when available. Never persist prompts,
-transcripts, generated content, or credentials in usage accounting.
+The additive `transcription_usage` ledger records provider/model, user,
+lecture/version, chunk/attempt, language, estimated usage, provider-reported
+usage when present, request IDs, outcome, and allowlisted rate-limit metadata.
+`transcription_usage_buckets` atomically reserves per-student daily audio and
+application-wide provider budget. Estimates are not labeled provider-confirmed.
+No generic ledger for notes, embeddings, or other AI operations is implemented
+in this phase. Never persist prompts, transcripts, generated content, or
+credentials in usage accounting.
 
 Enforce configurable per-user/global quotas and rate limits before provider
 calls, with an atomic usage check/reservation to prevent concurrent requests
@@ -223,13 +294,13 @@ unless implementation review justifies separately approved files.
 | Decision | Needed from | Blocking phase |
 |---|---|---|
 | Which supported Python version should be pinned for the MVP? | Technical lead | Before Phase 1 setup |
-| Which LLM, embedding, and Whisper-compatible vendors/models, regions, terms, and retention settings? | Product owner/security lead | Before integration phases 6-10 |
+| Which LLM and embedding vendors/models, regions, terms, and retention settings? | Product owner/security lead | Before later AI phases |
 | Which production private object-storage provider/region and deletion guarantee? | Technical lead/security lead | Before deployment |
-| Which audio extensions/content types are supported, and what is the configurable maximum recording duration? | Product/technical lead and chosen STT adapter | Before upload/STT release |
-| What per-user/global AI quotas, rate windows, concurrency caps, cost alert threshold, and usage-event retention period apply? | Product owner/technical lead | Before provider integration release |
+| What production maximum recording duration should be configured? | Product/technical lead and chosen STT adapter | Before upload/STT release |
+| What approved per-student transcription budget, Groq local ceiling, and usage-ledger retention period apply in production? | Product owner/technical lead | Before student launch |
 | What exact production cookie domain/SameSite/CORS origins and credential policy fit the frontend deployment? | Frontend/backend leads and security owner | Before integration deployment |
-| Email verification/reset, password composition, brute-force limits, and key rotation runbook? | Product/security owner | Before public release |
-| Classroom consent/notice, backup retention, account-deletion policy, and provider-side deletion guarantees? | Product/privacy owner | Before real student data |
+| Email verification/reset, brute-force limits, and key rotation runbook? | Product/security owner | Before public release |
+| Per-student classroom consent/notice workflow, backup retention, account-deletion policy, and Groq provider-side retention/deletion terms? | Product/privacy owner | Before external processing of real student data |
 | What configurable rule thresholds/weights and flashcard scheduling parameters should launch with? | Product/learning lead | Before learning phases 12-14 |
 | What IANA timezone validation library/source and DST policy are used? | Technical lead/product owner | Before revision planner |
 | Which MySQL host/version, connection limits, and production backup/restore guarantees are available? | Technical lead/operations owner | Before Phase 2 migrations/deployment |
@@ -239,9 +310,9 @@ unless implementation review justifies separately approved files.
 | CI/deployment manifests and operations runbook paths? | Technical lead | Before deployment |
 
 The architecture decisions in this log are approved. Remaining entries are
-implementation-time vendor, numeric policy, and deployment settings; they do
+implementation-time vendor, privacy, numeric policy, and deployment settings; they do
 not reopen the approved MySQL/SQLAlchemy/PyMySQL stack, InnoDB/`utf8mb4`,
 SQLite testing-only role, provider-neutral retrieval boundary, 100 MB upload
 cap, lecture-deletion retention rule, timezone behavior, or three
-service-module additions. No external service is represented as configured
-or tested.
+service-module additions. Provider adapters in this phase were verified with
+mocked responses only; no live provider integration test was run.

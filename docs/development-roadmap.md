@@ -83,16 +83,32 @@ deployment settings exist.
   supported MySQL version; SQLite tests cover only explicitly portable
   behavior before routes persist data.
 
-## Phase 3: Authentication
+## Phase 3: Core data models
+
+- **Objective:** define the relational entities and constraints required by
+  authentication, lectures, and learning workflows.
+- **Files:** `models/`, `database.py`, `migrations/`, model tests, and
+  `docs/database-design.md`.
+- **Dependencies:** Phase 2 database foundation.
+- **Deliverables:** user/session, subject/lecture/transcript/note, quiz,
+  flashcard, progress, and learning-support models with ownership relationships
+  and named constraints; Alembic migrations matching the model metadata.
+- **Testing:** model constraints and relationships; migration upgrade and
+  schema-drift checks against disposable test databases.
+- **Acceptance:** the application models and migration head agree; ownership
+  and cascade behavior match the database design.
+- **Gate:** schema and migration checks pass before authenticated APIs.
+
+## Phase 4: Authentication
 
 - **Objective:** deliver registration, login, refresh, logout, and profile
   retrieval/update with secure session revocation.
 - **Files:** `routes/auth.py`, `schemas/auth.py`, `schemas/user.py`,
   `models/user.py`, `services/auth_service.py`, `core/security.py`,
   `core/dependencies.py`, `tests/test_auth.py`.
-- **Dependencies:** Phases 1-2; approved cookie/CSRF/CORS pattern.
+- **Dependencies:** Phases 1-3; approved cookie/CSRF/CORS pattern.
 - **Deliverables:** Argon2 password verification; 15-minute JWT access tokens;
-  hashed rotating opaque refresh sessions with a 30-day absolute expiry;
+  hashed rotating refresh-JWT sessions with a 30-day expiry;
   in-memory-only browser access tokens; protected current-user dependency;
   `/users/me`; explicit credentialed CORS origins and CSRF checks.
 - **Testing:** success and invalid-credential flows; password hash not exposed;
@@ -103,7 +119,7 @@ deployment settings exist.
   unauthenticated callers.
 - **Gate:** security tests pass before adding user-owned content.
 
-## Phase 4: Subject and lecture management
+## Phase 5: Subject and lecture management
 
 - **Objective:** enable authenticated CRUD and ownership-safe catalog reads.
 - **Files:** `routes/subjects.py`, `routes/lectures.py`,
@@ -111,7 +127,7 @@ deployment settings exist.
   `models/lecture.py`, `tests/`, and approved additions
   `backend/app/services/subject_service.py` and
   `backend/app/services/lecture_service.py`.
-- **Dependencies:** Phases 1-3. Service additions are approved; do not create
+- **Dependencies:** Phases 1-4. Service additions are approved; do not create
   `catalog_service.py`.
 - **Deliverables:** list/create/get/update/delete subjects and lectures;
   pagination; parent/owner-aware access; defined cascade behavior.
@@ -121,14 +137,14 @@ deployment settings exist.
   accepts an owner ID from request JSON.
 - **Gate:** ownership and deletion tests pass before uploads.
 
-## Phase 5: Audio upload
+## Phase 6: Audio upload
 
 - **Objective:** accept private, validated audio for an owned lecture and
   persist upload metadata safely.
 - **Files:** `routes/lectures.py`, `services/file_service.py`,
   `models/lecture.py`, `schemas/lecture.py`, `config.py`, `tests/`;
   `backend/uploads/.gitkeep` (local-only storage root).
-- **Dependencies:** Phase 4; configure the approved 100 MB maximum, accepted
+- **Dependencies:** Phase 5; configure the approved 100 MB maximum, accepted
   extension/content-type pairs, and maximum recording duration. Local private
   storage and retain-until-lecture-deletion are approved.
 - **Deliverables:** streaming multipart endpoint; generated object key;
@@ -144,29 +160,67 @@ deployment settings exist.
   client path becomes a storage path; failure leaves a safe, consistent state.
 - **Gate:** upload limits and cleanup tests pass before invoking STT.
 
-## Phase 6: Transcription
+## Phase 7A: Transcription pipeline and worker
 
-- **Objective:** process queued audio through a Whisper-compatible adapter with
-  persisted status and safe retries.
+- **Objective:** provide a provider-neutral transcription contract and a
+  separate polling worker for queued private lecture audio. No real
+  speech-recognition vendor is selected in this phase.
 - **Files:** `services/transcription.py`, `workers/lecture_processor.py`,
-  `models/lecture.py`, `models/note.py` (transcript entity may live here or
-  `lecture.py` per approved model layout), `routes/lectures.py`,
+  existing `models/lecture.py` transcript entity, `routes/lectures.py`,
   `schemas/lecture.py`, `tests/`.
-- **Dependencies:** Phase 5; select provider for the approved provider-neutral
-  STT interface, terms, and credentials before
-  implementation; Phase 2 migrations.
-- **Deliverables:** provider-neutral STT interface and one selected adapter;
-  transcript normalization; public `awaiting_upload`, `queued`,
-  `transcribing`, `generating_notes`, `indexing`, `ready`, and `failed` states;
-  retry budget and safe error codes.
-- **Testing:** adapter contract with fake provider; timeout/rate limit/invalid
-  media; segment order/bounds; duplicate worker claim; idempotent retry; secrets
-  and raw provider payloads absent from logs.
-- **Acceptance:** state reflects reality; provider absence/failure is visible;
-  no duplicate transcript for the same processing version.
-- **Gate:** worker failure, retry, and ownership paths pass prior to generation.
+- **Dependencies:** Phase 6 uploads and existing Phase 3 transcript schema.
+- **Deliverables:** async `TranscriptionProvider` protocol, normalized
+  transcript/segment result types, validation and safe retryable errors;
+  `unconfigured` default and clearly marked development/test mock; worker
+  command `python -m app.workers.lecture_processor`; atomic claims, bounded
+  retries, stale-job recovery, owner-scoped private storage access; processing
+  status and authorized retry endpoints. In this phase `ready` means the
+  transcript transaction committed; it does not imply notes or indexing.
+- **Testing:** provider contract/mock/configuration, timeout and invalid result;
+  queued success/failure, retry budget/backoff, duplicate claims, idempotent
+  transcript persistence, stale jobs, missing/foreign audio references,
+  owner-scoped status/retry, and graceful shutdown on isolated SQLite/private
+  storage.
+- **Acceptance:** provider absence is explicit and fails safely; no external
+  provider is called; no duplicate transcript is created for a processing
+  version; a worker restart recovers stale work within the configured timeout.
+  The polling MVP provides bounded at-least-once attempts, not exactly-once
+  execution.
+- **Gate:** worker status, retry, ownership, and transcript-persistence tests
+  pass before notes generation.
 
-## Phase 7: AI notes and summaries
+## Phase 7B: Dual-provider transcription
+
+- **Objective:** add Groq primary and optional Cloudflare Workers AI backup to
+  the Phase 7A worker without changing the private-audio or transcript-version
+  guarantees.
+- **Files:** `services/transcription.py`, new provider adapters and
+  `services/provider_manager.py`, `services/audio_chunking.py`,
+  `services/transcription_usage.py`, `workers/lecture_processor.py`,
+  `models/lecture.py`, additive migration, `routes/lectures.py`,
+  `schemas/lecture.py`, `.env.example`, and focused tests.
+- **Dependencies:** Phase 7A; verify official provider schemas, request
+  limits, response structures, retention terms, and free-tier policies first.
+- **Deliverables:** Groq `whisper-large-v3-turbo` primary; optional Cloudflare
+  `@cf/openai/whisper-large-v3-turbo` backup; automatic/manual routing;
+  safe fallback classification; English/Hindi/Assamese and auto-detection;
+  language persisted per processing version; bounded private FFmpeg chunking;
+  UTC per-student and application usage reservations; free-tier-only
+  configuration gates; explicit uncertain-submission recovery.
+- **Testing:** mocked provider responses and routing only; quota and concurrent
+  reservations; Unicode; empty results; safe/unsafe fallback cases; chunk
+  ordering, overlap and cleanup; worker stale recovery, ownership and retry
+  protections; isolated SQLite migration and full backend suite. Live tests
+  require both explicit live-test and external-processing flags and never run
+  automatically.
+- **Acceptance:** provider absence is explicit; no unsupported oversized file
+  reaches a provider; no blind duplicate request follows a timeout or stale
+  submission; no fake transcript is persisted; no automatic paid fallback or
+  billing upgrade occurs; prior transcript versions remain intact.
+- **Gate:** all backend tests and isolated migration drift checks pass before
+  note generation work.
+
+## Phase 7C: AI notes and summaries
 
 - **Objective:** create validated summary, key points, definitions, and source
   references from a stored transcript.
@@ -175,7 +229,7 @@ deployment settings exist.
   approved; `workers/lecture_processor.py`, `routes/notes.py`,
   `schemas/note.py`, `models/note.py`, tests, and approved addition
   `backend/app/services/notes_service.py`.
-- **Dependencies:** Phase 6; select AI provider and budget/timeout policy
+- **Dependencies:** Phase 7B; select AI provider and budget/timeout policy
   before implementation.
 - **Deliverables:** provider-neutral structured generation; Pydantic and
   semantic validation; note version persistence; safe failure state; note
@@ -193,7 +247,7 @@ deployment settings exist.
 - **Files:** `services/rag_service.py`, `services/ai_service.py`,
   `workers/lecture_processor.py`, `models/lecture.py` or `models/note.py`
   (document chunk mapping), `database.py`, tests.
-- **Dependencies:** Phase 7; select an embedding provider and a separate
+- **Dependencies:** Phase 7C; select an embedding provider and a separate
   vector database or search solution for the provider-neutral retrieval
   adapter. No specific retrieval vendor is assumed.
 - **Deliverables:** deterministic chunking/versioning; provider-neutral
@@ -232,7 +286,7 @@ deployment settings exist.
 - **Files:** `routes/quizzes.py`, `schemas/quiz.py`, `models/quiz.py`,
   `services/quiz_service.py`, `services/ai_service.py`, `prompts/quiz.txt`,
   tests.
-- **Dependencies:** Phase 7; AI provider and generation cost limits.
+- **Dependencies:** Phase 7B; AI provider and generation cost limits.
 - **Deliverables:** strict generated question schema; validated choices,
   answer key, explanation, source references; safe quiz response excluding key.
 - **Testing:** provider output parsing and semantic validation; invalid options,
@@ -263,7 +317,7 @@ deployment settings exist.
 - **Files:** `routes/flashcards.py`, `schemas/learning.py`,
   `models/flashcard.py`, `services/flashcard_service.py`,
   `prompts/flashcards.txt`, tests.
-- **Dependencies:** Phase 7; approved card-generation and schedule policies.
+- **Dependencies:** Phase 7B; approved card-generation and schedule policies.
 - **Deliverables:** generation, list/detail/edit/delete, due-card query, review
   event history, next-due calculation.
 - **Testing:** malformed AI output, owner and lecture scope, allowed ratings,

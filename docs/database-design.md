@@ -86,18 +86,20 @@ Purpose: revoke/rotate refresh credentials and record active login sessions.
 |---|---|---|
 | `id` | UUID | PK; session identifier |
 | `user_id` | UUID | FK `users.id` ON DELETE CASCADE |
-| `refresh_token_hash` | VARCHAR(128) | required; hash/fingerprint, never raw token |
+| `family_id` | UUID | required; groups refresh-token rotations |
+| `jti` | VARCHAR(128) | required; unique refresh JWT identifier |
+| `refresh_token_hash` | VARCHAR(128) | required SHA-256 hash of the signed refresh JWT; never raw token |
 | `created_at`, `expires_at` | DATETIME(6) | required |
 | `last_used_at`, `revoked_at` | DATETIME(6) | nullable |
 | `replaced_by_session_id` | UUID | nullable self-FK; rotation lineage |
-| `user_agent_summary` | VARCHAR(256) | nullable, minimize retained data |
 
-Constraints/indexes: UQ `refresh_token_hash`; index `(user_id, revoked_at,
-expires_at)`; index on `expires_at` for cleanup. Refresh rotation invalidates
-the old credential in the same transaction that creates/updates its successor.
-The credential is opaque and high-entropy; persist only its cryptographic hash.
-Use the documented 30-day absolute-expiry default proposal unless the final
-security review selects a different value.
+Constraints/indexes: UQ `jti` and `refresh_token_hash`; indexes
+`(user_id, revoked_at, expires_at)`, `(family_id, revoked_at)`, and `expires_at`.
+Refresh JWTs are type-separated from access JWTs. Refresh rotation invalidates
+the old session in the same transaction that creates its successor. Reuse
+detection can locate and revoke the token family using `family_id`; token
+issuance and rotation routes are implemented in a later phase. Use the
+configured 30-day refresh expiry. User-agent details are not stored.
 
 ### `subjects` — essential
 
@@ -112,9 +114,12 @@ Purpose: a user's course/subject collection.
 | `color` | VARCHAR(16) | nullable presentation value |
 | `created_at`, `updated_at` | DATETIME(6) | required |
 
-Constraints/indexes: UQ `(user_id, name)` for MVP; index `(user_id,
-updated_at DESC)`. Product approval is needed if duplicate subject names or
-soft deletion should be allowed.
+Constraints / indexes: UQ `(user_id, name)` for MVP; index `(user_id,
+updated_at)`. ORM index direction stays implicit because Alembic's MySQL
+inspector compares the indexed columns but does not preserve sort direction;
+MySQL can scan the composite index in reverse for descending date ordering.
+Product approval is needed if duplicate subject names or soft deletion should
+be allowed.
 
 ### `lectures` — essential
 
@@ -131,6 +136,7 @@ Purpose: metadata, private audio object reference, and current processing state.
 | `audio_content_type` | VARCHAR(128) | nullable; server-detected actual type |
 | `audio_size_bytes` | BIGINT | nullable, positive when present |
 | `audio_duration_seconds` | INTEGER | nullable, positive when known |
+| `processing_language` | VARCHAR(16) | nullable `en`, `hi`, or `as`; null requests auto-detection |
 | `processing_status` | VARCHAR(32) | required; default `awaiting_upload` |
 | `processing_stage` | VARCHAR(32) | nullable internal stage |
 | `processing_attempt` | INTEGER | required, default 0 |
@@ -142,7 +148,7 @@ Purpose: metadata, private audio object reference, and current processing state.
 Constraints/indexes: check status against API enum; check sizes/duration are
 positive or null; enforce `audio_size_bytes <= 100000000` for accepted audio
 (100 MB, decimal); UQ `audio_object_key` when not null; index `(subject_id,
-created_at DESC)` and `(processing_status, processing_updated_at)` for lists
+created_at)` and `(processing_status, processing_updated_at)` for lists
 and worker claims. Owner is derived through `subjects.user_id`; every query
 must enforce it. If composite owner FKs are adopted, add `subjects` UQ
 `(id,user_id)` and matching owner columns/FKs consistently in child tables.
@@ -166,7 +172,7 @@ Purpose: normalized transcription result for a lecture processing version.
 | `created_at` | DATETIME(6) | required |
 
 Constraints/indexes: UQ `(lecture_id, processing_version)`; index
-`(lecture_id, created_at DESC)`. Do not store credentials or full raw provider
+`(lecture_id, created_at)`. Do not store credentials or full raw provider
 payload by default. Segment start must be nonnegative and end greater than
 start; validate in schema/service and as DB checks where portable.
 
@@ -187,7 +193,7 @@ Purpose: generated study notes tied to a transcript version.
 | `created_at`, `updated_at` | DATETIME(6) | required |
 
 Constraints/indexes: UQ `(lecture_id, processing_version)`; index
-`(lecture_id, created_at DESC)`. AI-generated structures must validate before
+`(lecture_id, created_at)`. AI-generated structures must validate before
 insert; model output never chooses the owner or foreign keys.
 
 ### `document_chunks` — essential for lecture-grounded tutor
@@ -432,30 +438,62 @@ Constraints/indexes: index `(revision_plan_id, scheduled_for, position)` and
 `(revision_plan_id, status)`. Verify every optional related resource belongs
 to the plan owner before insertion or update.
 
-### `ai_usage_events` — essential for quota/cost controls
+### `transcription_usage` — provider request ledger
 
-Purpose: record minimized usage and outcomes for AI and speech-provider calls.
+Purpose: record one row per provider/chunk attempt, reserve estimated usage
+before submission, and retain sanitized outcomes and rate-limit metadata.
 
 | Field | Type | Constraints / meaning |
 |---|---|---|
 | `id` | UUID | PK |
-| `user_id` | UUID | FK `users.id` ON DELETE CASCADE |
-| `request_id` | VARCHAR(64) | required correlation ID; not an auth credential |
-| `provider` | VARCHAR(64) | required non-secret provider name |
-| `model` | VARCHAR(128) | nullable non-secret model identifier |
-| `operation` | VARCHAR(48) | required: `transcription`, `notes`, `embedding`, `tutor`, `quiz`, `flashcards` |
-| `status` | VARCHAR(24) | required: `reserved`, `succeeded`, `failed`, `timed_out`, `rate_limited` |
-| `input_units`, `output_units` | BIGINT | nullable usage units/tokens as provider reports |
-| `audio_seconds` | INTEGER | nullable transcription duration |
-| `estimated_cost` | NUMERIC(12,6) | nullable estimate; not a billing source of truth |
+| `request_identifier` | UUID | unique ClassSathi correlation ID |
+| `user_id`, `lecture_id` | UUID | cascading FKs to owner and lecture |
+| `provider`, `model` | VARCHAR | non-secret provider and model identifiers |
+| `language` | VARCHAR(16) | requested `en`, `hi`, `as`, or null for detection |
+| `audio_duration_seconds` | NUMERIC(12,3) | estimated chunk duration |
+| `processing_version`, `attempt_number`, `chunk_index` | INTEGER | processing/request idempotency key |
+| `usage_date` | DATE | UTC accounting day |
+| `usage_unit` | VARCHAR(32) | `audio_seconds` for Groq; `neurons` for Cloudflare |
+| `estimated_usage_units` | NUMERIC(14,3) | local reservation estimate, never provider-confirmed |
+| `actual_usage_units`, `actual_usage_source` | NUMERIC / VARCHAR | nullable; populated only when reported by provider |
+| `provider_request_id` | VARCHAR(128) | nullable provider correlation ID |
+| `outcome` | VARCHAR(24) | `reserved`, `succeeded`, `empty`, `rejected`, `failed`, `uncertain`, or `released` |
+| `safe_error_code` | VARCHAR(64) | nullable sanitized error code |
+| `rate_limit_metadata` | JSON | allowlisted rate/usage headers only |
 | `created_at` | DATETIME(6) | required UTC |
 
-Constraints/indexes: index `(user_id, created_at DESC)`, `(operation,
-created_at DESC)`, and `(request_id)`. Do not store prompts, transcripts,
-generated text, credentials, or raw provider payloads. Reserve usage before a
-provider call, atomically enforce quota/rate policy, and finalize the same row
-with actual units/outcome afterward. Quota values and rate windows are
-validated configuration, not client-controlled data.
+The request ID is unique, and `(lecture_id, processing_version, provider,
+chunk_index, attempt_number)` is unique. Provider request IDs are not used for
+blind retries. No transcript, audio, credential, raw response body, or private
+audio path is stored in this ledger. A missing provider-reported usage value
+remains null; local estimates are never presented as actual usage.
+
+### `transcription_usage_buckets` — concurrent quota reservations
+
+Purpose: serialize daily per-student and application-wide reservations.
+
+| Field | Type | Constraints / meaning |
+|---|---|---|
+| `id` | UUID | PK |
+| `scope_key` | VARCHAR(64) | `user:<UUID>` or `application` |
+| `user_id` | UUID | nullable FK for per-student buckets; cascade on user deletion |
+| `provider` | VARCHAR(32) | `all` for student audio, otherwise provider name |
+| `usage_unit` | VARCHAR(32) | daily accounting unit |
+| `usage_date` | DATE | UTC reset date |
+| `reserved_units`, `consumed_units` | BIGINT | nonnegative atomic counters |
+| `blocked_until` | DATETIME(6) | nullable provider rate-limit cooldown |
+
+Unique key `(scope_key, provider, usage_unit, usage_date)` ensures one bucket
+per quota scope. Reservations update counters conditionally in a transaction;
+success and uncertain outcomes consume reserved capacity, while confirmed
+pre-submission rejection releases it. Provider quota exhaustion does not
+rewrite provider usage as known; it can block that provider until a reported
+reset time. Budgets are operator-configured and provider limits remain
+account-specific.
+
+Migration `4ef7cabe9d26` adds `lectures.processing_language` and these two
+tables without rewriting earlier revisions or removing the existing
+application tables.
 
 ## 3. Relationships
 
