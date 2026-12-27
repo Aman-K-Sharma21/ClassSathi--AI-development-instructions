@@ -117,6 +117,72 @@ solution, persist model/version metadata, and re-index when it changes. SQLite
 may use a fake adapter in lightweight tests; it is not a production vector
 fallback.
 
+### Current retrieval MVP (Phase 12.3)
+
+`services/rag_service.py` now implements deterministic lexical retrieval.
+Chunks are derived on demand from the lecture's current processing version:
+the current-version transcript segments and the current-version notes that
+belong to that transcript. No chunk table or migration is required. Transcript
+chunks keep the contributing segment indexes and their `start_seconds` and
+`end_seconds`; note chunks keep the persisted note-level `source_refs` and the
+note ID.
+
+Text is chunked into overlapping word-bounded passages (target 800 characters,
+120-character overlap, tiny trailing fragments merged into the previous chunk).
+Ranking uses BM25 term weighting with a boost for exact query-phrase matches,
+excludes zero-relevance passages, uses original passage order as a deterministic
+tie-breaker, and enforces a bounded `top_k` (maximum 10) and a total context
+budget (4000 characters). Text normalization uses Unicode NFC and casefolding,
+and tokenization keeps Unicode letters, combining marks, and digits, so Hindi
+and Assamese text is not stripped by an English-only tokenizer.
+
+Every retrieval is scoped to one lecture whose ownership is checked through
+`lecture -> subject -> user` with the authenticated `user_id`. Retrieval for a
+nonexistent or unowned lecture raises a domain not-found error. This is a
+lexical MVP only. Semantic embeddings, vector search, and a vector database are
+not implemented yet; the provider-neutral retrieval-store interface above
+remains the future path for semantic retrieval.
+
+### Grounded tutor answer generation (Phase 12.4)
+
+`services/tutor_answer_service.py` answers one student question using only the
+passages returned by `retrieve_lecture_context`. The question is trimmed and
+validated (non-empty, no null characters, maximum 2000 characters). Retrieval
+is always scoped to the authenticated user's requested lecture; the service
+never bypasses `rag_service` with direct content queries. The service does not
+persist messages and has no API route yet.
+
+When retrieval returns no relevant passages, the service does not call the AI
+provider. It returns a fixed response that says the available lecture material
+does not contain enough relevant information, with `has_relevant_context` set to
+false and an empty `source_refs` list.
+
+When passages exist, the service labels them deterministically P1, P2, P3 and
+builds the `prompts/tutor.txt` prompt. That prompt treats all passage text and
+the student question as untrusted reference data, tells the model to ignore
+embedded instructions, forbids invented facts or citations, requires at least
+one citation when lecture material is used, and asks for the same language as
+the question while keeping English, Hindi, and Assamese Unicode intact. The
+provider-neutral `generate_structured_output` helper is reused with the
+existing timeouts, temperature, and error types. The existing
+transcription_external_processing_enabled privacy gate is respected: external
+providers are not called when external processing is disabled, and the service
+raises the existing `AIExternalProcessingDisabled` error. No new privacy
+setting is added and no raw lecture text, question, answer, or credential is
+logged.
+
+Structured output must contain only `answer` and `cited_passage_ids`. The
+service rejects blank or oversized answers (maximum 4000 characters), duplicate
+citation IDs, citation IDs not present in the supplied passages, missing
+citations when evidence was used, and malformed provider output by raising
+`TutorAnswerInvalid`. Citation IDs are never copied into stored source
+references. The service maps each validated ID back to the original
+retrieval passage and builds safe JSON-compatible source references that
+contain the passage ID, source type, original source references, time bounds,
+segment IDs, and note/transcript IDs. No ranking scores, credentials, or user
+IDs are returned. This grounding layer sits on top of the current lexical BM25
+retrieval; semantic embedding search is not implemented yet.
+
 ## 5. File storage strategy
 
 - **Local development:** use private files under `backend/uploads/`, excluded

@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from app.models.quiz import Quiz, QuizAttempt
     from app.models.session import UserSession
     from app.models.subject import Subject
+    from app.models.tutor import TutorConversation
 
 
 class User(Base):
@@ -85,6 +86,11 @@ class User(Base):
         passive_deletes=True,
     )
     sessions: Mapped[list["UserSession"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    tutor_conversations: Mapped[list["TutorConversation"]] = relationship(
         back_populates="user",
         cascade="all, delete-orphan",
         passive_deletes=True,

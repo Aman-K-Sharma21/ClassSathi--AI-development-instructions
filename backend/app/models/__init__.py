@@ -9,6 +9,7 @@ from app.models.transcription_usage import (
     TranscriptionUsage,
     TranscriptionUsageBucket,
 )
+from app.models.tutor import TutorConversation, TutorMessage
 from app.models.user import User
 
 __all__ = [
@@ -27,6 +28,8 @@ __all__ = [
     "Transcript",
     "TranscriptionUsage",
     "TranscriptionUsageBucket",
+    "TutorConversation",
+    "TutorMessage",
     "User",
     "UserSession",
 ]

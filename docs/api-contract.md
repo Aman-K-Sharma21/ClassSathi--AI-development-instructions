@@ -639,6 +639,90 @@ return `404 not_found`.
 
 ## 7. AI tutor and chat
 
+The lecture-specific tutor conversation and message-submission endpoints below
+are implemented. Answers use lexical retrieval from the conversation's lecture
+and grounded AI generation; semantic embedding search is not implemented yet.
+The `/api/v1/chat/sessions` endpoints later in this section remain proposed.
+
+All tutor endpoints require `Authorization: Bearer <access_token>`. Every
+conversation lookup is scoped to the authenticated user. Unknown and unowned
+conversation or lecture IDs both return `404 not_found`, so ownership is not
+disclosed. Responses never include `user_id` or internal database fields.
+
+#### `POST /api/v1/lectures/{lecture_id}/tutor/conversations`
+
+- **Purpose/auth:** create a tutor conversation owned by the caller for an owned lecture; bearer required.
+- **Path:** `lecture_id` UUID.
+- **Request JSON:** optional `{"title": "Cell questions"}`; the body may be omitted. `title` is optional, maximum 200 characters, and surrounding whitespace is trimmed. A whitespace-only title becomes `null`. Unknown fields are rejected.
+- **201 response:**
+
+```json
+{"data": {"id": "a76d120b-0491-4139-8be7-f75d09fb6b49", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "title": "Cell questions", "created_at": "2026-12-27T10:15:00Z", "updated_at": "2026-12-27T10:15:00Z"}}
+```
+
+- Conversation fields are `id`, `lecture_id`, `title`, `created_at`, and `updated_at`. Messages and `user_id` are not included.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for a missing or unowned lecture; `422 validation_error` for an invalid title, unknown fields, or malformed body; `500 internal_error`.
+
+#### `GET /api/v1/tutor/conversations`
+
+- **Purpose/auth:** list caller-owned tutor conversations; bearer required.
+- **Query:** optional `lecture_id` UUID, `limit` (default 20, range 1–100), and `offset` (default 0, minimum 0).
+- **Request JSON:** none.
+- **200 response:** paginated conversation objects. Only the caller's conversations are returned, ordered by `updated_at` descending, then `id` descending, so pagination is stable. When `lecture_id` is supplied, only conversations for that owned lecture are returned; a missing or unowned lecture filter returns `404 not_found`.
+- **Example response:**
+
+```json
+{"data": {"items": [{"id": "a76d120b-0491-4139-8be7-f75d09fb6b49", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "title": "Cell questions", "created_at": "2026-12-27T10:15:00Z", "updated_at": "2026-12-27T10:15:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for an unknown or unowned lecture filter; `422 validation_error` for invalid `lecture_id`, `limit`, or `offset`; `500 internal_error`.
+
+#### `GET /api/v1/tutor/conversations/{conversation_id}`
+
+- **Purpose/auth:** retrieve one caller-owned tutor conversation; bearer required. Unowned and missing conversations both return `404 not_found`.
+- **Path:** `conversation_id` UUID. **Query/body:** none.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"id": "a76d120b-0491-4139-8be7-f75d09fb6b49", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "title": "Cell questions", "created_at": "2026-12-27T10:15:00Z", "updated_at": "2026-12-27T10:15:00Z"}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`; `422 validation_error` for a malformed `conversation_id`; `500 internal_error`.
+
+#### `GET /api/v1/tutor/conversations/{conversation_id}/messages`
+
+- **Purpose/auth:** list messages in a caller-owned tutor conversation; bearer required. Ownership is checked on the conversation before any message is read. Unowned and missing conversations both return `404 not_found`.
+- **Path:** `conversation_id` UUID.
+- **Query:** optional `limit` (default 20, range 1–100) and `offset` (default 0, minimum 0).
+- **Request JSON:** none.
+- **200 response:** paginated message objects in chronological order: `created_at` ascending, then `id` ascending as a deterministic tie-breaker. A conversation with no messages returns an empty `items` array and `total` of `0`. Each message has `id`, `role`, `content`, `source_refs`, and `created_at`. `role` is `user` or `assistant`. `source_refs` is a JSON array and defaults to `[]`. Messages are UTC timestamps.
+- **Example response:**
+
+```json
+{"data": {"items": [{"id": "f0309e1d-3e59-4839-9b9f-eb125dc0a554", "role": "assistant", "content": "A cell is the basic unit of life.", "source_refs": [{"start_seconds": 0.0, "end_seconds": 2.0}], "created_at": "2026-12-27T10:16:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`; `422 validation_error` for an invalid `conversation_id`, `limit`, or `offset`; `500 internal_error`. This endpoint is read-only.
+
+#### `POST /api/v1/tutor/conversations/{conversation_id}/messages`
+
+- **Purpose/auth:** submit a student question in a caller-owned tutor conversation, generate a grounded answer from that conversation's lecture, and persist both messages; bearer required.
+- **Path:** `conversation_id` UUID. The lecture is taken only from the verified conversation; client-supplied lecture IDs are not accepted.
+- **Request JSON:** `{"question": "What does the cell membrane do?"}`. `question` is required, trimmed, non-empty, contains no null characters, and is at most 2,000 characters. Unknown fields are rejected.
+- **201 response:**
+
+```json
+{"data": {"user_message": {"id": "2ab17677-7567-4e31-bdba-6dcaef8002ba", "role": "user", "content": "What does the cell membrane do?", "source_refs": [], "created_at": "2026-12-27T10:15:30Z"}, "assistant_message": {"id": "f0309e1d-3e59-4839-9b9f-eb125dc0a554", "role": "assistant", "content": "The cell membrane controls what enters and leaves the cell.", "source_refs": [{"passage_id": "P1", "source_type": "transcript", "source_refs": [{"segment_id": 0, "start_seconds": 0.0, "end_seconds": 10.0}], "start_seconds": 0.0, "end_seconds": 10.0, "segment_ids": [0], "note_id": null, "transcript_id": "71f98074-6646-4c54-a38f-2adc35282f60"}], "created_at": "2026-12-27T10:15:31Z"}, "has_relevant_context": true}}
+```
+
+- Each message object contains only `id`, `role`, `content`, `source_refs`, and `created_at`. Responses never expose `user_id`, provider details, ranking scores, or internal database fields.
+- **Grounding and citations:** retrieval uses the conversation lecture's current processing version only. The AI cites temporary passage IDs such as `P1`; the service validates the IDs and builds `assistant_message.source_refs` from the original retrieval passages, never from raw AI JSON. The user message always has an empty `source_refs` list. Invalid, duplicate, unknown, or missing citation IDs fail the request.
+- **No-context behaviour:** when retrieval finds no relevant lecture passages, the AI provider is not called. The response returns `has_relevant_context: false`, an assistant message with the deterministic message that the available lecture material does not contain enough relevant information, and an empty assistant `source_refs` list. Both messages are persisted normally.
+- **Ownership and privacy:** the conversation lookup requires both the conversation ID and the authenticated user's ID. Missing and unowned conversations both return `404 not_found`. External AI processing stays subject to `transcription_external_processing_enabled`; when disabled, no question or lecture text is sent to an external provider and the request returns `503 provider_unavailable` without persisting messages.
+- **Persistence and failures:** answer generation completes before any write begins. Only after successful generation are the user message, assistant message, and conversation `updated_at` written in one transaction and committed once. If generation fails or the database write fails, neither message is stored and `updated_at` does not change. The GET message-history endpoint returns the persisted user message before the assistant message.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for a missing or unowned conversation or lecture; `422 validation_error` for a blank, oversized, malformed, or null-containing question or unknown fields; `429 rate_limited` (with `Retry-After` when available); `502 provider_invalid_response` for malformed output or invalid citations; `503 provider_unavailable` when external processing is disabled or the provider is unavailable; `504 provider_timeout`; `500 internal_error` for persistence failures. Raw provider errors, traces, and credentials are never returned.
+
 #### `GET /api/v1/chat/sessions`
 
 - **Purpose/auth:** list caller's chat sessions; bearer required.

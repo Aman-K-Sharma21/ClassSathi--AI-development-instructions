@@ -225,6 +225,14 @@ representation, indexes, and query syntax outside the relational schema.
 SQLite tests may use a fake retrieval adapter; no SQLite vector-ranking
 fallback is assumed.
 
+Implementation note (Phase 12.3): this table is not created yet. The current
+retrieval MVP derives bounded lexical chunks on demand in
+`services/rag_service.py` from the lecture's current-version transcript and
+current-version notes, preserving segment timestamps and note source
+references. It performs BM25 lexical ranking without embeddings or a vector
+store. Persisting chunks and embeddings remains a future change only when
+semantic retrieval is implemented.
+
 ### `chat_sessions` — essential for persisted tutor conversations
 
 Purpose: conversation metadata and explicit lecture/subject context.

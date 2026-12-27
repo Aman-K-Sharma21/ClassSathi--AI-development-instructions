@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from app.models.progress import RevisionTask
     from app.models.quiz import Quiz
     from app.models.subject import Subject
+    from app.models.tutor import TutorConversation
 
 
 class Lecture(Base):
@@ -128,6 +129,11 @@ class Lecture(Base):
     revision_tasks: Mapped[list["RevisionTask"]] = relationship(
         back_populates="lecture",
         passive_deletes="all",
+    )
+    tutor_conversations: Mapped[list["TutorConversation"]] = relationship(
+        back_populates="lecture",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
     )
 
 

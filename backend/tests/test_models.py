@@ -89,6 +89,8 @@ def test_models_import_and_create_expected_tables(model_engine: Engine) -> None:
         "revision_tasks",
         "transcription_usage",
         "transcription_usage_buckets",
+        "tutor_conversations",
+        "tutor_messages",
     }
 
 
