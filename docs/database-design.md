@@ -404,6 +404,13 @@ Validate the mapping in the service and migration so MySQL's behavior of
 allowing multiple `NULL` values in a unique index cannot permit duplicate
 account-wide topics. Verify subject ownership.
 
+The existing schema stores no topic taxonomy or topic field on quizzes,
+questions, or flashcards. Those rows link only to a lecture. Phase 13.1
+therefore uses subject-scoped, lecture-level topics with
+`scope_key = subject_id` and `topic_key = 'lecture:<lecture UUID hex>'`.
+`topic_key` remains an arbitrary normalized service key; no migration is
+needed for this use.
+
 ### `revision_plans` — essential for personalized planning
 
 Purpose: user plan for a date range and optional exam/target date.

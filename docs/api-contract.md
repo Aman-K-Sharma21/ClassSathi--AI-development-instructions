@@ -1103,6 +1103,92 @@ POST workflow when its stored answer set is complete and valid. The original
 
 ## 10. Learning progress and revision planner
 
+Phase 13.2 implements `POST /api/v1/learning/gaps/detect` and
+`GET /api/v1/learning/gaps` below. Detection is deterministic and rule-based:
+it uses submitted, server-graded quiz answers and flashcard review history,
+with no AI calls or external services. The schema stores no topic taxonomy, so
+each owned lecture currently acts as one lecture-level topic proxy
+(`topic_key` is `lecture:<lecture UUID hex>` and `topic_name` is the lecture
+title), not an individual concept. The `/api/v1/learning/progress` and
+`/api/v1/learning/topics` entries and the revision-planner endpoints later in
+this section remain proposed.
+
+All learning gap endpoints require `Authorization: Bearer <access_token>`.
+Missing and unowned subject or lecture filters both return `404 not_found`.
+Responses never include `user_id`, `scope_key`, database row IDs, or other
+internal fields.
+
+A learning gap item has these fields: `topic_key`, `topic_name`, `subject_id`,
+`mastery_score` (0 to 1), `classification` (`weak`, `developing`, `strong`, or
+`insufficient_evidence`), `evidence_count`, `quiz_evidence_count`,
+`flashcard_evidence_count`, `weak_reason`, and `last_assessed_at`.
+Detection responses include the split quiz and flashcard evidence counts
+(null when that signal has no evidence). `GET /api/v1/learning/gaps` returns
+`null` for both split counts because `TopicPerformance` stores only the total
+`evidence_count`. `subject_id` may be `null` only for account-wide rows not
+created by the lecture-scoped detector. Timestamps are UTC.
+
+#### `POST /api/v1/learning/gaps/detect`
+
+- **Purpose/auth:** recalculate learning gaps for the authenticated user from
+existing quiz and flashcard evidence, upsert `TopicPerformance` rows in one
+transaction, and return the newly calculated results; bearer required. This is
+rule-based, not machine learning. Existing `TopicPerformance` rows are updated
+instead of duplicated.
+- **Path/query:** none.
+- **Request JSON:** optional; omit it, send `{}`, or send:
+
+```json
+{"subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d"}
+```
+
+Both fields are optional UUID filters. Omit them to detect across all owned
+lectures. Unknown fields, including owner IDs, are rejected. Filters are
+validated against the authenticated user by the detector; a missing, unowned,
+or mismatched subject/lecture filter returns `404 not_found`.
+- **200 response:** an object with `items`, ordered deterministically. Empty
+learning history returns an empty `items` array.
+
+```json
+{"data": {"items": [{"topic_key": "lecture:627b3195ec094c7a8dcb899422968b6d", "topic_name": "Cell structure", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "mastery_score": 1.0, "classification": "strong", "evidence_count": 3, "quiz_evidence_count": 2, "flashcard_evidence_count": 1, "weak_reason": null, "last_assessed_at": "2026-12-24T10:45:00Z"}]}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for a
+missing, unowned, or mismatched subject or lecture filter; `422 validation_error`
+for invalid UUIDs, unknown fields, or malformed JSON; `500 internal_error` for
+persistence failures. Error responses never include database details or
+another user's data.
+
+#### `GET /api/v1/learning/gaps`
+
+- **Purpose/auth:** read persisted `TopicPerformance` rows for the authenticated
+user only; bearer required. This endpoint is strictly read-only: it never runs
+detection, scores evidence, or modifies records.
+- **Path:** none.
+- **Query:** optional `subject_id` UUID, optional `classification` (`weak`,
+`developing`, `strong`, or `insufficient_evidence`), `limit` (default 20,
+range 1-100), and `offset` (default 0, minimum 0). Results are always filtered
+by the authenticated user's ID. A missing or unowned `subject_id` filter
+returns `404 not_found`. Unknown query parameters are ignored under the
+contract-wide rule that clients must not rely on ignored fields; no query can
+select another user's rows.
+- **Request JSON:** none.
+- **Ordering:** `mastery_score` ascending (lowest mastery first), then
+`topic_key` ascending, then `scope_key` ascending, then row ID ascending, so
+pagination is deterministic. `topic_name` is the current owned lecture title
+for `lecture:` keys, or the stored `topic_key` when no owned lecture matches
+(for example, legacy or non-lecture keys).
+- **200 response:** paginated learning gap items. `quiz_evidence_count` and
+`flashcard_evidence_count` are `null` on this endpoint.
+
+```json
+{"data": {"items": [{"topic_key": "lecture:627b3195ec094c7a8dcb899422968b6d", "topic_name": "Cell structure", "subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "mastery_score": 0.4, "classification": "weak", "evidence_count": 5, "quiz_evidence_count": null, "flashcard_evidence_count": null, "weak_reason": "low_quiz_accuracy", "last_assessed_at": "2026-12-24T10:45:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for a
+missing or unowned `subject_id`; `422 validation_error` for invalid
+`subject_id`, `classification`, `limit`, or `offset`; `500 internal_error`.
+
 #### `GET /api/v1/learning/progress`
 
 - **Purpose/auth:** return caller's learning summary; bearer required.

@@ -382,3 +382,49 @@ SQLite testing-only role, provider-neutral retrieval boundary, 100 MB upload
 cap, lecture-deletion retention rule, timezone behavior, or three
 service-module additions. Provider adapters in this phase were verified with
 mocked responses only; no live provider integration test was run.
+
+## 13. Rule-based learning gap detection (Phase 13.1)
+
+This is a deterministic rule engine, not machine learning. It makes no AI or
+external-service calls and uses no semantic topic classification.
+
+- **Topic attribution source:** Quizzes, questions, and flashcards store no
+topic name or topic identifier. The only reliable structured relation is
+`Quiz.lecture_id` and `Flashcard.lecture_id`. The detector therefore treats
+each owned lecture as one lecture-scoped topic: `topic_key` is
+`lecture:<lecture UUID hex>`, `topic_name` is the persisted lecture title,
+`subject_id` is the lecture's subject, and `scope_key = subject_id`. Quizzes
+or flashcards without `lecture_id` are excluded. Question wording is never
+used for topic inference.
+- **Quiz evidence:** only answers from attempts owned by the user with
+`QuizAttempt.status = 'submitted'`, an owned quiz, and a persisted non-null
+`QuizAnswer.is_correct` value. Each `QuizAnswer.id` counts once. Unsubmitted,
+rejected, and ungraded answers do not count.
+- **Flashcard evidence:** all `FlashcardReview` rows owned by the user whose
+flashcard is owned and linked to a lecture. All review history is used, not
+`due_at`. Each review counts once. Ratings map to fixed scores: `again=0.0`,
+`hard=0.5`, `good=0.75`, `easy=1.0`.
+- **Mastery formula:** quiz signal is `correct / counted quiz answers`.
+Flashcard signal is the mean rating score. If both signals have evidence,
+`mastery = 0.6 * quiz + 0.4 * flashcard`. If only one signal has evidence,
+that signal alone is used; a missing signal never contributes zero. Mastery
+is rounded half-up to three decimal places (`NUMERIC(4,3)`).
+- **Thresholds:** with enough evidence, weak is mastery below 0.500,
+developing is 0.500 to below 0.750, and strong is 0.750 or higher.
+- **Minimum evidence:** at least two counted observations (quiz answers plus
+flashcard reviews) are needed to classify. Fewer observations return
+`insufficient_evidence` with the provisional mastery score, not zero. Topics
+with no evidence produce no result and no `TopicPerformance` row. Weak topics
+set `weak_reason` to `low_quiz_accuracy` or `low_flashcard_recall`; other
+classes set it to null.
+- **Persistence:** the service upserts `TopicPerformance` by
+`(user_id, scope_key, topic_key)`, updates the existing row on reruns,
+preserves the latest `last_assessed_at` in UTC, and sets `updated_at` in UTC.
+All writes share one transaction and roll back together on failure.
+`subject_id` and `lecture_id` filters verify ownership and raise a not-found
+service error for missing or unowned scopes.
+- **Limitations:** topics are lecture-level proxies, not fine-grained
+concepts; multiple lectures on one concept stay separate. There is no topic
+taxonomy, so lecture titles are display names only and topic keys use lecture
+UUIDs. Flashcard evidence is limited to cards linked to a lecture. No
+recency decay, attempt-count weighting, or confidence model exists yet.
