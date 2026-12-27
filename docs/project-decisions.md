@@ -428,3 +428,46 @@ concepts; multiple lectures on one concept stay separate. There is no topic
 taxonomy, so lecture titles are display names only and topic keys use lecture
 UUIDs. Flashcard evidence is limited to cards linked to a lecture. No
 recency decay, attempt-count weighting, or confidence model exists yet.
+
+## 14. Personalized revision planning (Phase 14.1)
+
+The planner consumes persisted data only. It does not run learning-gap
+detection and makes no AI or external-service calls.
+
+- **Task generation:** weak stored topics create a high-priority
+`review_weak_topic` task on the current local date. Developing topics create a
+normal-priority `review_developing_topic` task on the current local date.
+Strong and insufficient-evidence topics create no task. Only owned
+`TopicPerformance` rows whose `lecture:<UUID hex>` key resolves to an owned
+lecture in the same subject are used; other keys are skipped.
+- **Flashcard scheduling:** owned flashcards linked to an owned lecture with
+`due_at` before the end of the planning horizon are grouped into one task per
+lecture. Overdue cards (`due_at <= now`) create a high-priority
+`review_flashcards_overdue` task on the current local date. Otherwise the
+lecture creates a normal-priority `review_flashcards_upcoming` task on its
+earliest local due date. Cards without lecture attribution are ignored, and
+`due_at` (not review ratings) controls scheduling.
+- **Planning period and timezone:** the period starts on the current date in
+the user's stored IANA timezone and covers `horizon_days` calendar days,
+default 7, minimum 1, maximum 30. An invalid stored timezone falls back to UTC.
+All persisted instants remain UTC-aware. Task scheduling is deterministic:
+tasks sort by scheduled date, priority (high first), source kind (topics
+before flashcards), and stable source identifiers. At most 100 generated
+tasks are kept per run.
+- **Idempotency:** an active `RevisionPlan` is reused only when the owner,
+subject scope, start date, and end date match. Existing generated tasks are
+matched by stable source keys, not title text: `(topic_performance_id,
+lecture_id)` for topic tasks and `lecture_id` with `topic_performance_id IS
+NULL` for flashcard tasks, limited to the planner task types. Matched tasks
+are left unchanged; missing tasks are appended in deterministic order. The
+schema has no uniqueness constraint for these keys, so sequential calls are
+idempotent but concurrent calls could race.
+- **Completion and user edits:** existing tasks are never deleted or updated.
+Completed/skipped status, `completed_at`, titles, dates, positions, and other
+user-edited fields are preserved. If a topic or card schedule changes later,
+the old task remains as generated; a different task type for the same topic
+still matches the existing source, so no duplicate task is created. Obsolete
+tasks are not removed in this phase.
+- **Persistence:** the plan and new tasks are written in one transaction and
+rolled back together on failure. Plans for different subjects or periods can
+both stay active because the schema has no single-active-plan constraint.

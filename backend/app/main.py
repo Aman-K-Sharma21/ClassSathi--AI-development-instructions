@@ -14,6 +14,7 @@ from app.routes.learning import router as learning_router
 from app.routes.lectures import router as lectures_router
 from app.routes.notes import router as notes_router
 from app.routes.quizzes import router as quizzes_router
+from app.routes.revision import router as revision_router
 from app.routes.subjects import router as subjects_router
 from app.routes.tutor import router as tutor_router
 
@@ -46,6 +47,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(flashcards_router, prefix=settings.api_v1_prefix)
     application.include_router(quizzes_router, prefix=settings.api_v1_prefix)
     application.include_router(learning_router, prefix=settings.api_v1_prefix)
+    application.include_router(revision_router, prefix=settings.api_v1_prefix)
     application.include_router(tutor_router, prefix=settings.api_v1_prefix)
 
     @application.exception_handler(APIError)

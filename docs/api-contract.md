@@ -1109,8 +1109,11 @@ it uses submitted, server-graded quiz answers and flashcard review history,
 with no AI calls or external services. The schema stores no topic taxonomy, so
 each owned lecture currently acts as one lecture-level topic proxy
 (`topic_key` is `lecture:<lecture UUID hex>` and `topic_name` is the lecture
-title), not an individual concept. The `/api/v1/learning/progress` and
-`/api/v1/learning/topics` entries and the revision-planner endpoints later in
+title), not an individual concept. Phase 14.2 implements `POST /api/v1/revision/plans/generate`,
+`GET /api/v1/revision/plans`, `GET /api/v1/revision/plans/{plan_id}`, and
+`PATCH /api/v1/revision/tasks/{task_id}` below. The
+`/api/v1/learning/progress` and `/api/v1/learning/topics` entries and the
+older `/api/v1/revision-plans` and `/api/v1/revision-tasks` entries later in
 this section remain proposed.
 
 All learning gap endpoints require `Authorization: Bearer <access_token>`.
@@ -1188,6 +1191,140 @@ for `lecture:` keys, or the stored `topic_key` when no owned lecture matches
 - **Errors/statuses:** `401 authentication_required`; `404 not_found` for a
 missing or unowned `subject_id`; `422 validation_error` for invalid
 `subject_id`, `classification`, `limit`, or `offset`; `500 internal_error`.
+
+### Revision planner endpoints (implemented)
+
+All revision planner endpoints require
+`Authorization: Bearer <access_token>`. Plans and tasks are always scoped to
+the authenticated user; missing and unowned resources both return
+`404 not_found`. Responses never include `user_id` or internal database-only
+fields. Priority is computed from stored task type using the Phase 14.1
+planner rules, not stored or supplied by clients.
+
+Planning is rule-based and does not run learning-gap detection. Weak topics
+create high-priority `review_weak_topic` tasks and developing topics create
+normal-priority `review_developing_topic` tasks on the current local date;
+strong and insufficient-evidence topics create no task. Owned flashcards due
+before the horizon end are grouped into one task per lecture: overdue cards
+create a high-priority `review_flashcards_overdue` task on the current local
+date, and other due cards create a normal-priority
+`review_flashcards_upcoming` task on the earliest local due date. The default
+horizon is 7 days, range 1-30, and dates use the user's stored IANA timezone
+(UTC fallback). Existing active plans are reused only when owner, subject
+scope, start date, and end date match; existing generated tasks are matched by
+stable source foreign keys and are never updated or deleted, so completion
+and user edits are preserved. Sequential calls are idempotent; the schema has
+no unique source constraint, so concurrent generation could race.
+
+A plan object has `id`, `subject_id`, `title`, `start_date`, `end_date`,
+`target_date`, `status` (`active`, `completed`, `archived`), `total_tasks`,
+`pending_tasks`, `completed_tasks`, `created_at`, and `updated_at`. A task
+object has `id`, `title`, `task_type`, `priority` (`high` or `normal`),
+`description`, `scheduled_for`, `status` (`pending`, `completed`, `skipped`),
+`position`, `completed_at`, `lecture_id`, `lecture_title`, and `topic_key`.
+Timestamps are UTC.
+
+#### `POST /api/v1/revision/plans/generate`
+
+- **Purpose/auth:** generate or reuse an active revision plan from persisted
+topic performance and flashcard schedules; bearer required. This never runs
+learning-gap detection and implements no scheduling in the route. Repeated
+requests reuse the active plan and existing tasks according to the planner
+idempotency rules.
+- **Path/query:** none.
+- **Request JSON:** optional; omit it, send `{}`, or send:
+
+```json
+{"subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "horizon_days": 7}
+```
+
+`subject_id` and `lecture_id` are optional UUID filters. `horizon_days`
+defaults to 7 and must be an integer from 1 to 30. Unknown fields, including
+owner IDs, are rejected. Missing, unowned, or mismatched filters return
+`404 not_found`.
+- **200 response:** the plan detail plus `created_tasks`, the number of tasks
+newly added by this request. Empty learning history returns a valid plan with
+an empty `tasks` array and zero counts.
+
+```json
+{"data": {"id": "a10e5531-2776-4cde-9421-fd0c74dcc931", "subject_id": null, "title": "Revision plan (2026-12-27 to 2027-01-02)", "start_date": "2026-12-27", "end_date": "2027-01-02", "target_date": null, "status": "active", "total_tasks": 1, "pending_tasks": 1, "completed_tasks": 0, "created_tasks": 1, "created_at": "2026-12-27T10:00:00Z", "updated_at": "2026-12-27T10:00:00Z", "tasks": [{"id": "80475370-0024-47b6-a52b-297410b808a7", "title": "Review weak topic: Cell structure", "task_type": "review_weak_topic", "priority": "high", "description": "Revise this lecture because its stored topic mastery is weak.", "scheduled_for": "2026-12-27", "status": "pending", "position": 0, "completed_at": null, "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "lecture_title": "Cell structure", "topic_key": "lecture:627b3195ec094c7a8dcb899422968b6d"}]}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for a
+missing, unowned, or mismatched subject or lecture filter;
+`422 validation_error` for invalid UUIDs, horizon, unknown fields, or
+malformed JSON; `500 internal_error` for persistence failures.
+
+#### `GET /api/v1/revision/plans`
+
+- **Purpose/auth:** list caller-owned plans; bearer required. Strictly
+read-only: never generates a plan or runs learning-gap detection.
+- **Path:** none.
+- **Query:** optional `status` (`active`, `completed`, `archived`), optional
+`subject_id` UUID, `limit` (default 20, range 1-100), and `offset` (default 0,
+minimum 0). An unowned or missing `subject_id` filter returns `404 not_found`.
+- **Ordering:** `updated_at` descending, then `id` descending, for stable
+pagination. Each item has the plan summary fields including task counts and
+no task array.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"items": [{"id": "a10e5531-2776-4cde-9421-fd0c74dcc931", "subject_id": null, "title": "Revision plan (2026-12-27 to 2027-01-02)", "start_date": "2026-12-27", "end_date": "2027-01-02", "target_date": null, "status": "active", "total_tasks": 1, "pending_tasks": 1, "completed_tasks": 0, "created_at": "2026-12-27T10:00:00Z", "updated_at": "2026-12-27T10:00:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for a
+missing or unowned `subject_id`; `422 validation_error` for invalid `status`,
+`subject_id`, `limit`, or `offset`; `500 internal_error`.
+
+#### `GET /api/v1/revision/plans/{plan_id}`
+
+- **Purpose/auth:** retrieve one owned plan and its tasks; bearer required.
+Unowned and missing plans both return `404 not_found`. Strictly read-only.
+- **Path:** `plan_id` UUID. **Query/body:** none except the path ID.
+- **Ordering:** tasks are ordered by `position` ascending, then task `id`
+ascending. A plan with no tasks returns `"tasks": []`. The response uses the
+plan detail fields and includes all safe task fields. Task priority and
+description are computed from the planner rules and stored task type.
+- **Request JSON:** none.
+- **200 response:** same plan detail shape without `created_tasks`.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`;
+`422 validation_error` for malformed `plan_id`; `500 internal_error`.
+
+#### `PATCH /api/v1/revision/tasks/{task_id}`
+
+- **Purpose/auth:** update completion status of an owned task; bearer
+required. Ownership is checked through
+`RevisionTask -> RevisionPlan -> RevisionPlan.user_id`. Missing and unowned
+tasks both return `404 not_found`.
+- **Path:** `task_id` UUID.
+- **Request JSON:** only `status` is accepted. Unknown fields are rejected.
+
+```json
+{"status": "completed"}
+```
+
+Allowed values are `pending`, `completed`, and `skipped`. Clients cannot
+change title, priority, task type, schedule, position, lecture/topic links,
+plan fields, or ownership.
+- **Status behaviour:** changing to `completed` sets `completed_at` to the
+current UTC timestamp. Changing to `pending` or `skipped` clears
+`completed_at`. Repeating `completed` on an already completed task keeps the
+existing `completed_at`. Repeating the same status is safe and does not
+change other task fields; title, schedule, position, task type, source links,
+and plan fields are never modified by this endpoint.
+- **200 response:**
+
+```json
+{"data": {"id": "80475370-0024-47b6-a52b-297410b808a7", "title": "Review weak topic: Cell structure", "task_type": "review_weak_topic", "priority": "high", "description": "Revise this lecture because its stored topic mastery is weak.", "scheduled_for": "2026-12-27", "status": "completed", "position": 0, "completed_at": "2026-12-27T11:00:00Z", "lecture_id": "627b3195-ec09-4c7a-8dcb-899422968b6d", "lecture_title": "Cell structure", "topic_key": "lecture:627b3195ec094c7a8dcb899422968b6d"}}
+```
+
+- **Transactions and errors:** the update uses one transaction, row locking
+where supported by the database (MySQL row locking semantics are not verified
+in SQLite tests), and rolls back on persistence failure. Errors:
+`401 authentication_required`; `404 not_found`; `422 validation_error` for
+invalid status or unknown fields; `500 internal_error` with a safe generic
+message.
 
 #### `GET /api/v1/learning/progress`
 

@@ -429,6 +429,9 @@ Purpose: user plan for a date range and optional exam/target date.
 Constraints/indexes: index `(user_id, status, start_date)` and optional
 `(subject_id, start_date)`. Verify subject ownership matches `user_id`. One
 active plan per user may be enforced only if product behavior is approved.
+Phase 14.1 reuses an active plan only when owner, subject scope, `start_date`,
+and `end_date` match, so multiple active plans can exist for different
+periods or scopes.
 
 ### `revision_tasks` — essential
 
@@ -451,7 +454,12 @@ lecture.
 
 Constraints/indexes: index `(revision_plan_id, scheduled_for, position)` and
 `(revision_plan_id, status)`. Verify every optional related resource belongs
-to the plan owner before insertion or update.
+to the plan owner before insertion or update. Phase 14.1 matches existing
+tasks by stable foreign keys (`topic_performance_id` plus `lecture_id` for
+topic tasks; `lecture_id` for flashcard tasks) and task type. There is no
+unique constraint on these generated-source combinations, so sequential
+regeneration is idempotent in one transaction; concurrent planner calls need
+application locking or a future product-approved constraint.
 
 ### `transcription_usage` — provider request ledger
 
