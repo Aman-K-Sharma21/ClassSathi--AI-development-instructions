@@ -315,7 +315,7 @@ Purpose: one user's attempt at a quiz and server-calculated outcome.
 | `status` | VARCHAR(24) | required: `in_progress`, `submitted`, `expired` |
 | `started_at` | DATETIME(6) | required |
 | `submitted_at` | DATETIME(6) | nullable |
-| `score` | NUMERIC(5,2) | nullable, server-calculated percentage |
+| `score` | NUMERIC(5,2) | nullable, server-calculated points (`1.00` per correct answer; divide by `question_count` for percentage) |
 | `correct_count`, `question_count` | INTEGER | nullable until submitted |
 
 Constraints/indexes: index `(user_id, started_at DESC)`, `(quiz_id,

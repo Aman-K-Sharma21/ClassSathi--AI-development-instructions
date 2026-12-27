@@ -1453,21 +1453,102 @@ message.
 
 ## 11. Analytics
 
-#### `GET /api/v1/analytics/overview`
+Phase 15.2 implements `GET /api/v1/analytics/overview` below. The
+`GET /api/v1/analytics/subjects/{subject_id}` entry at the end of this section
+remains proposed.
 
-- **Purpose/auth:** aggregate caller-owned activity for dashboard; bearer required.
-- **Query:** optional `from`, `to` UTC instants (exclusive `to`).
+### `GET /api/v1/analytics/overview` (implemented)
+
+- **Purpose/auth:** return caller-owned learning analytics for the dashboard;
+  `Authorization: Bearer <access_token>` required. The route delegates to the
+  existing read-only analytics service and performs no calculations, gap
+  detection, revision-plan generation, database writes, caching, or external
+  provider calls. Every source query is scoped to the authenticated user.
+- **Path/query:** no path parameter. Query parameters:
+  - `period_days`: `7`, `30`, or `90`; default `30`. Other values and malformed
+    values return `422 validation_error`.
+  - `subject_id`: optional owned subject UUID. The service validates ownership;
+    a missing or unowned subject returns `404 not_found` with the same safe
+    message, so another user's subject existence is not revealed. A malformed
+    UUID returns `422 validation_error`. When supplied, overall metrics,
+    learning-gap counts, subject breakdown, and timeline are filtered to that
+    subject.
 - **Request JSON:** none.
-- **200 response:**
+- **200 response envelope:** a top-level `data` object with `period`,
+  `overall`, `learning_gaps`, `subjects`, and `activity_timeline`. Responses
+  never expose `user_id`, credentials, provider details, raw question text, or
+  raw flashcard content. Only `subject_id` is included as a subject identifier.
 
 ```json
-{"data": {"period": {"from": "2026-12-01T00:00:00Z", "to": "2027-01-01T00:00:00Z"}, "subjects_count": 3, "lectures_count": 8, "ready_lectures_count": 6, "quiz_attempts": 12, "average_quiz_score": 76.25, "flashcard_reviews": 84, "due_flashcards": 9, "weak_topics_count": 4, "ai_usage": {"input_tokens": 18000, "output_tokens": 3200, "transcription_seconds": 540, "quota_remaining_tokens": 8200, "quota_remaining_transcription_seconds": 900}}}
+{"data": {"period": {"period_days": 30, "start_date": "2026-11-28", "end_date": "2026-12-27", "start_at": "2026-11-28T00:00:00Z", "end_at": "2026-12-28T00:00:00Z", "timezone": "Asia/Kolkata", "timezone_fallback": false}, "overall": {"quizzes": {"submitted_attempts": 1, "graded_questions": 1, "correct_answers": 1, "accuracy_percentage": 100.0, "average_quiz_percentage": 100.0}, "flashcards": {"total_reviews": 1, "rating_counts": {"again": 0, "hard": 0, "good": 1, "easy": 0}, "distinct_reviewed_flashcards": 1, "due_flashcards": 1, "overdue_flashcards": 1}, "revision": {"total_tasks": 2, "completed_tasks": 1, "pending_tasks": 1, "skipped_tasks": 0, "completion_percentage": 50.0}}, "learning_gaps": {"weak": 1, "developing": 0, "strong": 0, "insufficient_evidence": 0, "total_topics": 1}, "subjects": [{"subject_id": "61aa0d7d-2f17-40fb-a52b-07aaf7a68cf3", "subject_name": "Biology", "quizzes": {"submitted_attempts": 1, "graded_questions": 1, "correct_answers": 1, "accuracy_percentage": 100.0, "average_quiz_percentage": 100.0}, "flashcards": {"total_reviews": 1, "rating_counts": {"again": 0, "hard": 0, "good": 1, "easy": 0}, "distinct_reviewed_flashcards": 1, "due_flashcards": 1, "overdue_flashcards": 1}, "revision": {"total_tasks": 2, "completed_tasks": 1, "pending_tasks": 1, "skipped_tasks": 0, "completion_percentage": 50.0}, "learning_gaps": {"weak": 1, "developing": 0, "strong": 0, "insufficient_evidence": 0, "total_topics": 1}}], "activity_timeline": [{"activity_date": "2026-11-28", "quiz_attempts": 0, "flashcard_reviews": 0, "completed_revision_tasks": 0, "total_events": 0}, {"activity_date": "2026-12-27", "quiz_attempts": 1, "flashcard_reviews": 1, "completed_revision_tasks": 1, "total_events": 3}]}}
 ```
 
-- **Errors/statuses:** `401 authentication_required`; `422 validation_error`;
-  `500 internal_error`.
+The example timeline is shortened to two entries; real responses include one
+bucket for every local date in the selected period.
 
-#### `GET /api/v1/analytics/subjects/{subject_id}`
+- **Fields and metric behaviour:**
+  - `period.period_days`, `start_date`, and `end_date` describe inclusive local
+    calendar days ending on the current date in the user's stored IANA timezone.
+    `start_at` and `end_at` are the corresponding UTC bounds, with `end_at`
+    exclusive. `timezone` is the effective timezone. Invalid or empty stored
+    timezones fall back to `UTC` and set `timezone_fallback: true`. Only 7, 30,
+    and 90 day periods are supported; all-time is not available.
+  - `overall.quizzes`: `submitted_attempts` counts owned submitted attempts with
+    non-null `submitted_at` in the period; expired and in-progress attempts do
+    not count. `graded_questions` counts non-null `QuizAnswer.is_correct` values
+    on those attempts; `correct_answers` counts true values;
+    `accuracy_percentage = correct_answers / graded_questions * 100`.
+    `average_quiz_percentage` averages `score / question_count * 100` over
+    submitted attempts with non-null `score` and positive `question_count`.
+    Accuracy and average are `null` when no valid denominator exists.
+  - `overall.flashcards`: `total_reviews` and the actual rating counts in
+    `rating_counts` (`again`, `hard`, `good`, `easy`) cover owned reviews on
+    owned flashcards in the period. `distinct_reviewed_flashcards` counts
+    distinct reviewed cards in the period. `due_flashcards` counts owned cards
+    with `due_at <= now`; `overdue_flashcards` counts owned cards due before the
+    start of the current local day. Due counts are current snapshots, not
+    period-limited. Absent rating counts are `0`.
+  - `overall.revision`: current counts across owned plan tasks (`total_tasks`,
+    `completed_tasks`, `pending_tasks`, `skipped_tasks`);
+    `completion_percentage = completed_tasks / total_tasks * 100`. These counts
+    are not period-limited. Completion is `null` when there are no tasks, not
+    `0`.
+  - `learning_gaps`: counts of stored owned `TopicPerformance` rows classified
+    with existing thresholds: `weak`, `developing`, `strong`,
+    `insufficient_evidence`, and `total_topics`. Analytics never runs gap
+    detection or changes stored rows. Counts are `0` when no records exist; this
+    is a count, not a performance score.
+  - `subjects`: owned subjects ordered by name ascending, then subject ID
+    ascending. Each entry contains `subject_id`, `subject_name`, and the same
+    quiz, flashcard, revision, and learning-gap structures. Subject attribution
+    uses reliable owned links: lecture links for quizzes/cards, owned plan
+    subject for tasks, and owned subject for topic rows. Unattributed records
+    remain in overall owner totals where applicable but are not assigned to a
+    subject. An owned subject with no activity is included with zero counts and
+    `null` percentages.
+  - `activity_timeline`: one deterministic entry per local date in the period,
+    ascending, including zero-event days. `activity_date` is a local date;
+    `quiz_attempts`, `flashcard_reviews`, and `completed_revision_tasks` count
+    owned events inside the UTC period bounds and bucket them on the effective
+    timezone's local date; `total_events` is their sum. Pending and skipped tasks
+    and tasks without `completed_at` are not counted.
+  - Empty datasets return a valid response with zero counts, `null` percentage
+    metrics where no denominator exists, `subjects: []` or empty subject rows,
+    and zero-event timeline days.
+- **Errors/statuses:** `401 authentication_required`; `404 not_found` for a
+  missing or unowned `subject_id`; `422 validation_error` for unsupported or
+  malformed `period_days` or malformed `subject_id`; `500 internal_error` with a
+  safe generic message for analytics persistence failures. Unexpected failures
+  are not swallowed or replaced with fake analytics. SQL errors, stack traces,
+  user IDs, and database details are never exposed.
+- **Limitations:** quiz attempts and flashcard reviews are period-limited,
+  while revision progress, gap distribution, and due/overdue counts are current
+  snapshots. Timeline bucketing reads period event timestamps into the service
+  to preserve IANA timezone correctness. There are no attendance, study-time,
+  lecture-view, or AI-usage metrics. No caching is used, so responses cannot
+  leak owner data across users.
+
+### `GET /api/v1/analytics/subjects/{subject_id}` (proposed)
 
 - **Purpose/auth:** aggregate learning activity for one owned subject; bearer required.
 - **Path:** `subject_id` UUID. **Query:** optional `from`, `to`.

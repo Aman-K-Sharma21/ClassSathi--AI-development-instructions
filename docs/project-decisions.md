@@ -469,5 +469,81 @@ the old task remains as generated; a different task type for the same topic
 still matches the existing source, so no duplicate task is created. Obsolete
 tasks are not removed in this phase.
 - **Persistence:** the plan and new tasks are written in one transaction and
-rolled back together on failure. Plans for different subjects or periods can
-both stay active because the schema has no single-active-plan constraint.
+  rolled back together on failure. Plans for different subjects or periods can
+  both stay active because the schema has no single-active-plan constraint.
+
+## 15. Learning analytics service (Phase 15.1)
+
+The analytics service is read-only. It reads existing owned records and uses
+no AI calls, gap detection runs, revision-plan generation, or database writes.
+
+- **Data sources and ownership:** every query is scoped to the authenticated
+  `user_id`. Quizzes belong to their owner through `Quiz.user_id` and
+  `QuizAttempt.user_id`; answers are included only through owned attempts.
+  Flashcard reviews require both review and flashcard ownership. Revision
+  tasks are included only through owned plans (`RevisionPlan.user_id`).
+  `TopicPerformance` rows use `TopicPerformance.user_id`. An optional
+  `subject_id` must belong to the user; an unknown or unowned subject raises a
+  not-found service error.
+- **Period and timezone:** supported `period_days` values are 7, 30, and 90,
+  with a default of 30. The period is `period_days` inclusive local calendar
+  days ending on the current date in the user's stored IANA timezone. UTC
+  query bounds are the local-day start converted to UTC and the next local-day
+  start after the end date converted to UTC; event windows are inclusive at
+  the start and exclusive at the end. Invalid or empty stored timezones fall
+  back to UTC, and the result reports the effective timezone and whether the
+  fallback occurred. All-time periods are not supported in this phase.
+  Timestamps passed as `now` must be timezone-aware.
+- **Quiz metrics:** submitted attempts are owned `QuizAttempt` rows with
+  `status = 'submitted'` and non-null `submitted_at` inside the period; expired
+  and in-progress attempts are excluded. Graded questions count non-null
+  `QuizAnswer.is_correct` values inside those submitted attempts. Accuracy is
+  `correct_answers / graded_questions * 100`, rounded to two decimals. The
+  persisted `score` is points (`1.00` per correct answer), not a percentage;
+  average quiz percentage uses `score / question_count * 100` only for
+  submitted attempts with non-null `score` and positive `question_count`, then
+  averages those attempt percentages. Accuracy and average are null when no
+  graded data exists.
+- **Flashcard metrics:** reviews are owned reviews in the period whose
+  flashcard is also owned. Ratings are grouped using the actual persisted
+  values `again`, `hard`, `good`, and `easy`; absent ratings are zero counts.
+  Distinct reviewed flashcards count distinct owned `flashcard_id` values in
+  the same window. Due cards are owned cards with `due_at <= now`; overdue
+  cards are owned cards with `due_at` before the start of the current local
+  day. Due counts are current snapshots, not period-limited, and include
+  owned cards without a lecture link.
+- **Revision and learning-gap metrics:** revision progress counts all owned
+  plan tasks, optionally filtered by plan subject, regardless of period:
+  total, pending, completed, skipped, and completion percentage
+  (`completed / total * 100`, or null when total is zero). Learning-gap counts
+  classify stored owned `TopicPerformance` rows with the Phase 13 thresholds
+  (insufficient evidence below 2 observations, weak below 0.500, developing
+  below 0.750, strong at or above 0.750). Analytics never reruns detection or
+  changes those rows. The overall gap distribution includes account-wide rows
+  with null `subject_id`; subject breakdowns include only rows linked to an
+  owned subject.
+- **Subject breakdown and attribution:** owned subjects are ordered by name,
+  then id. Quiz metrics for a subject require the quiz to link through
+  `lecture_id` to an owned lecture in that owned subject. Flashcard metrics
+  require the card to link through `lecture_id` to an owned lecture in that
+  owned subject. Revision tasks require an owned plan whose `subject_id` is
+  that owned subject, and topic rows must reference that owned subject.
+  Unattributed records (null lecture, plan subject, or topic subject) remain
+  in overall totals where owner-scoped but are excluded from subject rows and
+  are never assigned to a subject by guesswork.
+- **Activity timeline:** one bucket exists for every local calendar date in
+  the period, including zero-activity days. Buckets count owned submitted quiz
+  attempts by `submitted_at`, owned flashcard reviews by `reviewed_at`, and
+  owned completed revision tasks by `completed_at`, all inside the UTC period
+  bounds and converted to the effective timezone before assigning a date.
+  Pending and skipped tasks and tasks without `completed_at` do not count.
+  Timestamps are fetched in the period and bucketed in Python because portable
+  SQL date conversion does not preserve arbitrary IANA timezones.
+- **Empty data and limitations:** counts are zero when no records exist, while
+  performance and completion metrics without a denominator are null rather
+  than zero. A subject with no activity still appears with zero counts and
+  null percentages. There is no separate attendance, study-time, lecture-view,
+  or AI-usage metric in this service. Subject attribution depends on persisted
+  lecture/subject links, timeline bucketing reads period timestamps into
+  Python, and the schema has no timezone-aware SQL date grouping. No API route
+  or migration is included in Phase 15.1.

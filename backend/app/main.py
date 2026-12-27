@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 
 from app.config import Settings, get_settings
 from app.core.exceptions import APIError
+from app.routes.analytics import router as analytics_router
 from app.routes.auth import router as auth_router
 from app.routes.flashcards import router as flashcards_router
 from app.routes.health import router as health_router
@@ -48,6 +49,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(quizzes_router, prefix=settings.api_v1_prefix)
     application.include_router(learning_router, prefix=settings.api_v1_prefix)
     application.include_router(revision_router, prefix=settings.api_v1_prefix)
+    application.include_router(analytics_router, prefix=settings.api_v1_prefix)
     application.include_router(tutor_router, prefix=settings.api_v1_prefix)
 
     @application.exception_handler(APIError)
