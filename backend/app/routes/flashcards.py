@@ -20,6 +20,10 @@ from app.schemas.flashcard import (
     FlashcardPagination,
     FlashcardResponse,
     FlashcardResponseEnvelope,
+    FlashcardProgressSummaryResponse,
+    FlashcardReviewHistoryData,
+    FlashcardReviewHistoryItem,
+    FlashcardReviewHistoryResponse,
     FlashcardReviewRequest,
     FlashcardReviewResponse,
     FlashcardReviewResponseEnvelope,
@@ -41,6 +45,8 @@ from app.services.flashcard_service import (
     FlashcardSourceNotReady,
     generate_flashcards,
     get_flashcard,
+    get_flashcard_progress_summary,
+    list_flashcard_reviews,
     list_flashcards,
     submit_flashcard_review,
 )
@@ -165,6 +171,22 @@ def list_flashcards_route(
 
 
 @router.get(
+    "/flashcards/progress/summary",
+    response_model=FlashcardProgressSummaryResponse,
+    summary="Get caller-owned flashcard progress summary",
+)
+def get_flashcard_progress_summary_route(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> FlashcardProgressSummaryResponse:
+    try:
+        summary = get_flashcard_progress_summary(db, user.id)
+    except FlashcardPersistenceError:
+        raise _internal_flashcard_error() from None
+    return FlashcardProgressSummaryResponse(data=summary)
+
+
+@router.get(
     "/flashcards/{flashcard_id}",
     response_model=FlashcardResponseEnvelope,
     summary="Get an owned flashcard",
@@ -181,6 +203,42 @@ def get_flashcard_route(
     except FlashcardPersistenceError:
         raise _internal_flashcard_error() from None
     return FlashcardResponseEnvelope(data=_flashcard_response(card))
+
+
+@router.get(
+    "/flashcards/{flashcard_id}/reviews",
+    response_model=FlashcardReviewHistoryResponse,
+    summary="List caller-owned flashcard review history",
+)
+def list_flashcard_reviews_route(
+    flashcard_id: UUID,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> FlashcardReviewHistoryResponse:
+    try:
+        reviews, total = list_flashcard_reviews(
+            db,
+            user.id,
+            flashcard_id,
+            limit=limit,
+            offset=offset,
+        )
+    except FlashcardNotFound:
+        raise _flashcard_not_found() from None
+    except FlashcardPersistenceError:
+        raise _internal_flashcard_error() from None
+    return FlashcardReviewHistoryResponse(
+        data=FlashcardReviewHistoryData(
+            items=[_review_history_item(review) for review in reviews],
+            pagination=FlashcardPagination(
+                limit=limit,
+                offset=offset,
+                total=total,
+            ),
+        )
+    )
 
 
 @router.post(
@@ -221,6 +279,17 @@ def submit_flashcard_review_route(
     except FlashcardPersistenceError:
         raise _internal_flashcard_error() from None
     return FlashcardReviewResponseEnvelope(data=_review_response(review))
+
+
+def _review_history_item(
+    review: FlashcardReview,
+) -> FlashcardReviewHistoryItem:
+    return FlashcardReviewHistoryItem(
+        rating=review.rating,
+        reviewed_at=review.reviewed_at,
+        interval_days_after=review.interval_days_after,
+        due_at_after=review.due_at_after,
+    )
 
 
 def _review_response(review: FlashcardReview) -> FlashcardReviewResponse:

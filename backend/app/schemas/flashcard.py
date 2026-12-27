@@ -176,3 +176,36 @@ class FlashcardReviewResponse(BaseModel):
 
 class FlashcardReviewResponseEnvelope(BaseModel):
     data: FlashcardReviewResponse
+
+
+class FlashcardReviewHistoryItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rating: FlashcardReviewRating
+    reviewed_at: datetime
+    interval_days_after: int = Field(ge=1)
+    due_at_after: datetime
+
+
+class FlashcardReviewHistoryData(BaseModel):
+    items: list[FlashcardReviewHistoryItem]
+    pagination: FlashcardPagination
+
+
+class FlashcardReviewHistoryResponse(BaseModel):
+    data: FlashcardReviewHistoryData
+
+
+class FlashcardProgressSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    total_flashcards: int = Field(ge=0)
+    due_flashcards: int = Field(ge=0)
+    upcoming_flashcards: int = Field(ge=0)
+    total_reviews: int = Field(ge=0)
+    reviews_today: int = Field(ge=0)
+    reviewed_flashcards: int = Field(ge=0)
+
+
+class FlashcardProgressSummaryResponse(BaseModel):
+    data: FlashcardProgressSummary

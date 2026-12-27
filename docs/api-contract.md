@@ -950,7 +950,7 @@ POST workflow when its stored answer set is complete and valid. The original
 - **Purpose/auth:** list caller-owned cards; bearer required.
 - **Query:** optional `lecture_id` UUID, `due_before` timezone-aware UTC timestamp, `limit` (default 20, range 1–100), and `offset` (default 0, minimum 0).
 - **Request JSON:** none.
-- **200 response:** paginated card objects with `id`, `lecture_id`, `front`, `back`, `due_at`, and `source_refs`. When `due_before` is supplied, only cards with `due_at` at or before that timestamp are returned. Results are ordered by `created_at` descending, then `id` ascending.
+- **200 response:** paginated card objects with `id`, `lecture_id`, `front`, `back`, `due_at`, and `source_refs`. When `due_before` is supplied, only caller-owned cards with `due_at <= due_before` (inclusive) are returned. `due_before` must be timezone-aware; naive or malformed timestamps return `422 validation_error`. `limit` and `offset` must be in range; unknown or invalid filters return `422 validation_error`. Results are ordered by `created_at` descending, then `id` ascending, so pagination is stable. The endpoint never changes flashcard schedules or review history.
 - **Example response:**
 
 ```json
@@ -958,6 +958,20 @@ POST workflow when its stored answer set is complete and valid. The original
 ```
 
 - **Errors/statuses:** `401 authentication_required`; `404 not_found` for an unowned lecture filter; `422 validation_error`; `500 internal_error`.
+
+#### `GET /api/v1/flashcards/progress/summary`
+
+- **Purpose/auth:** return caller-owned flashcard progress counts; bearer required.
+- **Path/query/body:** none. The static path is matched before `/api/v1/flashcards/{flashcard_id}`.
+- **Request JSON:** none.
+- **200 response:**
+
+```json
+{"data": {"total_flashcards": 12, "due_flashcards": 3, "upcoming_flashcards": 9, "total_reviews": 40, "reviews_today": 5, "reviewed_flashcards": 8}}
+```
+
+- **Definitions (all values count only the authenticated user's data, including only reviews on owned cards):** `total_flashcards` is all owned cards. `due_flashcards` counts cards with `due_at <= now` (current UTC timestamp). `upcoming_flashcards` counts cards with `due_at > now`. `total_reviews` is all owned-card reviews. `reviews_today` counts reviews with `reviewed_at` in the current UTC calendar day, from `00:00:00Z` inclusive to the next `00:00:00Z` exclusive. `reviewed_flashcards` counts distinct owned cards with at least one review. No mastery percentages or streaks are returned. The endpoint never changes schedules or review history.
+- **Errors/statuses:** `401 authentication_required`; `500 internal_error`.
 
 #### `GET /api/v1/flashcards/{flashcard_id}`
 
@@ -971,6 +985,21 @@ POST workflow when its stored answer set is complete and valid. The original
 ```
 
 - **Errors/statuses:** `401 authentication_required`; `404 not_found`; `500 internal_error`.
+
+#### `GET /api/v1/flashcards/{flashcard_id}/reviews`
+
+- **Purpose/auth:** list the review history of one caller-owned card, newest first; bearer required. Returns `404 not_found` for an unknown or unowned card.
+- **Path:** `flashcard_id` UUID.
+- **Query:** optional `limit` (default 20, range 1–100) and `offset` (default 0, minimum 0).
+- **Request JSON:** none.
+- **200 response:** paginated review history ordered by `reviewed_at` descending, then `review_id` descending for stable pagination. Each item has `rating`, `reviewed_at`, `interval_days_after`, and `due_at_after` (UTC timestamps). Responses never expose `user_id`, `idempotency_key`, `review_id`, or `flashcard_id` inside items.
+- **Example response:**
+
+```json
+{"data": {"items": [{"rating": "good", "reviewed_at": "2026-12-24T10:40:00Z", "interval_days_after": 1, "due_at_after": "2026-12-25T10:40:00Z"}], "pagination": {"limit": 20, "offset": 0, "total": 1}}}
+```
+
+- **Errors/statuses:** `401 authentication_required`; `404 not_found`; `422 validation_error` for invalid `limit`, `offset`, or `flashcard_id`; `500 internal_error`. The endpoint is read-only and never changes schedules or review history.
 
 #### `POST /api/v1/flashcards/{flashcard_id}/reviews`
 

@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import UUID
 
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import distinct, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
@@ -21,6 +21,7 @@ from app.models.types import utc_now
 from app.schemas.flashcard import (
     DEFAULT_FLASHCARDS,
     FlashcardGenerateRequest,
+    FlashcardProgressSummary,
     FlashcardReviewRequest,
     GeneratedFlashcards,
 )
@@ -494,6 +495,125 @@ def get_flashcard(
     if card is None:
         raise FlashcardNotFound
     return card
+
+
+def list_flashcard_reviews(
+    db: Session,
+    user_id: UUID,
+    flashcard_id: UUID,
+    *,
+    limit: int,
+    offset: int,
+) -> tuple[list[FlashcardReview], int]:
+    try:
+        owned_card = db.scalar(
+            select(Flashcard.id).where(
+                Flashcard.id == flashcard_id,
+                Flashcard.user_id == user_id,
+            )
+        )
+        if owned_card is None:
+            raise FlashcardNotFound
+        conditions = (
+            FlashcardReview.flashcard_id == flashcard_id,
+            FlashcardReview.user_id == user_id,
+        )
+        total = db.scalar(
+            select(func.count()).select_from(FlashcardReview).where(*conditions)
+        ) or 0
+        reviews = list(
+            db.scalars(
+                select(FlashcardReview)
+                .where(*conditions)
+                .order_by(
+                    FlashcardReview.reviewed_at.desc(),
+                    FlashcardReview.id.desc(),
+                )
+                .offset(offset)
+                .limit(limit)
+            )
+        )
+    except FlashcardNotFound:
+        raise
+    except SQLAlchemyError:
+        db.rollback()
+        raise FlashcardPersistenceError from None
+    return reviews, total
+
+
+def get_flashcard_progress_summary(
+    db: Session,
+    user_id: UUID,
+    *,
+    now: datetime | None = None,
+) -> FlashcardProgressSummary:
+    current_time = _normalize_review_time(now)
+    day_start = current_time.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_end = day_start + timedelta(days=1)
+    try:
+        total_flashcards = db.scalar(
+            select(func.count())
+            .select_from(Flashcard)
+            .where(Flashcard.user_id == user_id)
+        ) or 0
+        due_flashcards = db.scalar(
+            select(func.count())
+            .select_from(Flashcard)
+            .where(
+                Flashcard.user_id == user_id,
+                Flashcard.due_at <= current_time,
+            )
+        ) or 0
+        upcoming_flashcards = db.scalar(
+            select(func.count())
+            .select_from(Flashcard)
+            .where(
+                Flashcard.user_id == user_id,
+                Flashcard.due_at > current_time,
+            )
+        ) or 0
+        review_scope = (
+            select(func.count())
+            .select_from(FlashcardReview)
+            .join(
+                Flashcard,
+                Flashcard.id == FlashcardReview.flashcard_id,
+            )
+            .where(
+                FlashcardReview.user_id == user_id,
+                Flashcard.user_id == user_id,
+            )
+        )
+        total_reviews = db.scalar(review_scope) or 0
+        reviews_today = db.scalar(
+            review_scope.where(
+                FlashcardReview.reviewed_at >= day_start,
+                FlashcardReview.reviewed_at < day_end,
+            )
+        ) or 0
+        reviewed_flashcards = db.scalar(
+            select(func.count(distinct(FlashcardReview.flashcard_id)))
+            .select_from(FlashcardReview)
+            .join(
+                Flashcard,
+                Flashcard.id == FlashcardReview.flashcard_id,
+            )
+            .where(
+                FlashcardReview.user_id == user_id,
+                Flashcard.user_id == user_id,
+            )
+        ) or 0
+    except SQLAlchemyError:
+        db.rollback()
+        raise FlashcardPersistenceError from None
+    return FlashcardProgressSummary(
+        total_flashcards=total_flashcards,
+        due_flashcards=due_flashcards,
+        upcoming_flashcards=upcoming_flashcards,
+        total_reviews=total_reviews,
+        reviews_today=reviews_today,
+        reviewed_flashcards=reviewed_flashcards,
+    )
 
 
 def _coerce_review_request(submission: object) -> FlashcardReviewRequest:
