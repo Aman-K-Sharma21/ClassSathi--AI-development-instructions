@@ -1,10 +1,11 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_current_user
+from app.core.rate_limit import enforce_rate_limit
 from app.core.exceptions import APIError
 from app.database import get_db
 from app.models import User
@@ -28,7 +29,7 @@ from app.services.gap_detector import (
     list_topic_performance,
 )
 
-router = APIRouter(tags=["Learning"])
+router = APIRouter(tags=["Learning"], dependencies=[Depends(enforce_rate_limit)])
 
 
 @router.post(
@@ -37,17 +38,19 @@ router = APIRouter(tags=["Learning"])
     summary="Recalculate learning gaps from quiz and flashcard evidence",
 )
 def detect_learning_gaps_route(
+    request: Request,
+    _: None = Depends(enforce_rate_limit),
     payload: LearningGapDetectionRequest | None = Body(default=None),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> LearningGapDetectionResponse:
-    request = payload or LearningGapDetectionRequest()
+    request_body = payload or LearningGapDetectionRequest()
     try:
         results = detect_learning_gaps(
             db,
             user.id,
-            subject_id=request.subject_id,
-            lecture_id=request.lecture_id,
+            subject_id=request_body.subject_id,
+            lecture_id=request_body.lecture_id,
         )
     except GapDetectorScopeNotFound:
         raise _gap_scope_not_found() from None

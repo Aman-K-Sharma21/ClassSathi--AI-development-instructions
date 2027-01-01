@@ -223,8 +223,67 @@ def get_transcription_provider(
         if settings.environment.casefold() not in {"development", "test"}:
             raise TranscriptionProviderNotConfigured
         return MockTranscriptionProvider()
+    if settings.transcription_provider == "groq":
+        if not settings.transcription_external_processing_enabled:
+            raise TranscriptionProviderNotConfigured(
+                "transcription_external_processing_enabled=true is required."
+            )
+        if not settings.groq_enabled:
+            raise TranscriptionProviderNotConfigured(
+                "GROQ_ENABLED=true is required."
+            )
+        if not settings.groq_free_tier_confirmed:
+            raise TranscriptionProviderNotConfigured(
+                "GROQ_FREE_TIER_CONFIRMED=true is required."
+            )
+        if settings.groq_daily_audio_seconds_budget <= 0:
+            raise TranscriptionProviderNotConfigured(
+                "GROQ_DAILY_AUDIO_SECONDS_BUDGET must be greater than zero."
+            )
+        if (
+            settings.groq_api_key is None
+            or not settings.groq_api_key.get_secret_value().strip()
+        ):
+            raise TranscriptionProviderNotConfigured(
+                "GROQ_API_KEY is required."
+            )
+    if settings.transcription_provider == "cloudflare":
+        if not settings.transcription_external_processing_enabled:
+            raise TranscriptionProviderNotConfigured(
+                "transcription_external_processing_enabled=true is required."
+            )
+        if not settings.cloudflare_enabled:
+            raise TranscriptionProviderNotConfigured(
+                "CLOUDFLARE_ENABLED=true is required."
+            )
+        if not settings.cloudflare_free_tier_confirmed:
+            raise TranscriptionProviderNotConfigured(
+                "CLOUDFLARE_FREE_TIER_CONFIRMED=true is required."
+            )
+        if settings.cloudflare_daily_neuron_budget <= 0:
+            raise TranscriptionProviderNotConfigured(
+                "CLOUDFLARE_DAILY_NEURON_BUDGET must be greater than zero."
+            )
+        if (
+            settings.cloudflare_account_id is None
+            or settings.cloudflare_api_token is None
+            or not settings.cloudflare_api_token.get_secret_value().strip()
+        ):
+            raise TranscriptionProviderNotConfigured(
+                "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required."
+            )
+    if settings.transcription_provider == "unconfigured":
+        raise TranscriptionProviderNotConfigured
     if not settings.groq_enabled and not settings.cloudflare_enabled:
         raise TranscriptionProviderNotConfigured
+    if settings.transcription_provider == "groq" and db is None:
+        from app.services.groq_transcription import GroqTranscriptionProvider
+
+        return GroqTranscriptionProvider(settings)
+    if settings.transcription_provider == "cloudflare" and db is None:
+        from app.services.cloudflare_transcription import CloudflareWhisperProvider
+
+        return CloudflareWhisperProvider(settings)
     from app.services.provider_manager import TranscriptionProviderManager
 
     return TranscriptionProviderManager(

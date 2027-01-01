@@ -4,9 +4,12 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import Settings, get_settings
 from app.core.exceptions import APIError
+from app.core.request_limits import RequestBodyLimitMiddleware
+from app.core.security_headers import SecurityHeadersMiddleware
 from app.routes.analytics import router as analytics_router
 from app.routes.auth import router as auth_router
 from app.routes.flashcards import router as flashcards_router
@@ -20,18 +23,86 @@ from app.routes.subjects import router as subjects_router
 from app.routes.tutor import router as tutor_router
 
 
+class UnhandledErrorMiddleware:
+    """Convert unhandled exceptions into a sanitized 500 JSON response.
+
+    The middleware runs inside the CORS and security-header middleware so the
+    sanitized error response still receives those headers. In debug mode the
+    exception is re-raised and the framework's debug traceback is used.
+    """
+
+    def __init__(self, app: ASGIApp, *, settings: Settings) -> None:
+        self.app = app
+        self.settings = settings
+
+    async def __call__(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def send_with_tracking(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_tracking)
+        except Exception:
+            if (
+                self.settings.debug
+                or self.settings.environment.casefold() != "production"
+                or response_started
+            ):
+                raise
+            state = scope.setdefault("state", {})
+            request_id = state.get("request_id") or f"req_{uuid4().hex}"
+            state["request_id"] = request_id
+            response = JSONResponse(
+                status_code=500,
+                content={
+                    "error": {
+                        "code": "internal_error",
+                        "message": "The server could not complete the request.",
+                        "details": [],
+                        "request_id": request_id,
+                    }
+                },
+            )
+            await response(scope, receive, send)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
+    docs_enabled = bool(settings.api_docs_enabled)
     application = FastAPI(
         title=settings.app_name,
         description="ClassSathi backend API.",
         version="0.1.0",
         debug=settings.debug,
+        openapi_url="/openapi.json" if docs_enabled else None,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+    )
+    application.add_middleware(
+        RequestBodyLimitMiddleware,
+        settings=settings,
+    )
+    application.add_middleware(
+        UnhandledErrorMiddleware,
+        settings=settings,
     )
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_allow_origins,
-        allow_credentials=True,
+        allow_credentials=settings.cors_allow_credentials,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=[
             "Authorization",
@@ -39,6 +110,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             settings.csrf_header_name,
             "Idempotency-Key",
         ],
+    )
+    application.add_middleware(
+        SecurityHeadersMiddleware,
+        settings=settings,
     )
     application.include_router(health_router, prefix=settings.api_v1_prefix)
     application.include_router(auth_router, prefix=settings.api_v1_prefix)

@@ -10,6 +10,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import Settings
+from app.core.rate_limit import (
+    enforce_login_account_limit,
+    get_client_ip,
+)
 from app.core.security import (
     TokenValidationError,
     create_access_token,
@@ -68,10 +72,6 @@ def register_user(
     settings: Settings,
 ) -> IssuedSession:
     normalized_email = email.strip().lower()
-    with db.begin():
-        if db.scalar(select(User.id).where(User.email == normalized_email)):
-            raise EmailAlreadyRegistered
-
     password_hash = hash_password(password)
     user = User(
         email=normalized_email,
@@ -81,12 +81,10 @@ def register_user(
     )
 
     try:
-        with db.begin():
-            if db.scalar(select(User.id).where(User.email == normalized_email)):
-                raise EmailAlreadyRegistered
-            db.add(user)
-            db.flush()
-            issued = _issue_session(db, user, settings)
+        db.add(user)
+        db.flush()
+        issued = _issue_session(db, user, settings)
+        db.commit()
     except IntegrityError:
         db.rollback()
         if db.scalar(select(User.id).where(User.email == normalized_email)):
@@ -103,15 +101,15 @@ def authenticate_user(
     settings: Settings,
 ) -> IssuedSession:
     normalized_email = email.strip().lower()
-    with db.begin():
-        user = db.scalar(select(User).where(User.email == normalized_email))
-        candidate_hash = (
-            user.password_hash if user is not None else _dummy_password_hash()
-        )
-        password_matches = verify_password(password, candidate_hash)
-        if user is None or not password_matches or not user.is_active:
-            raise InvalidCredentials
-        issued = _issue_session(db, user, settings)
+    user = db.scalar(select(User).where(User.email == normalized_email))
+    candidate_hash = (
+        user.password_hash if user is not None else _dummy_password_hash()
+    )
+    password_matches = verify_password(password, candidate_hash)
+    if user is None or not password_matches or not user.is_active:
+        raise InvalidCredentials
+    issued = _issue_session(db, user, settings)
+    db.commit()
     return issued
 
 
@@ -171,6 +169,37 @@ def rotate_refresh_session(
     if replay_detected or account_inactive or issued is None:
         raise InvalidRefreshSession
     return issued
+
+
+def reject_duplicate_refresh_tokens(
+    db: Session,
+    tokens: list[str],
+    settings: Settings,
+) -> None:
+    """Reject ambiguous duplicate refresh cookies and revoke their families.
+
+    Browsers normally send one refresh cookie per request. If a request
+    carries more than one distinct value (cookie tossing or a stale cookie),
+    the session families referenced by those values are revoked so a replayed
+    token cannot be used.
+    """
+    now = datetime.now(timezone.utc)
+    for token in tokens:
+        try:
+            claims = decode_token(token, "refresh", settings)
+            user_id = UUID(str(claims["sub"]))
+            jti = str(claims["jti"])
+        except TokenValidationError:
+            continue
+        with db.begin():
+            current = db.scalar(
+                select(UserSession)
+                .where(UserSession.user_id == user_id, UserSession.jti == jti)
+                .with_for_update()
+            )
+            if current is not None:
+                _revoke_session_family(db, user_id, current.family_id, now)
+    raise InvalidRefreshSession
 
 
 def revoke_refresh_session(

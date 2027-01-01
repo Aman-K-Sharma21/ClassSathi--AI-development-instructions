@@ -16,9 +16,17 @@ from app.models.types import utc_now
 from app.schemas.note import GeneratedNote
 from app.services.ai_service import (
     AIInvalidOutput,
+    AIResult,
     TextGenerationProvider,
-    generate_structured_output,
+    generate_with_timeout,
     get_ai_provider,
+    parse_structured_output,
+    pydantic_to_groq_schema,
+)
+from app.services.ai_usage_service import (
+    AiUsageService,
+    execute_accounted_ai_call,
+    make_accounted_call,
 )
 
 NOTES_QUEUE_STAGE = "queued_notes"
@@ -117,6 +125,17 @@ def _format_segments(segments: object) -> str:
     return "\n".join(lines) if lines else "(no timestamped segments available)"
 
 
+def normalize_generated_note_payload(
+    payload: dict[str, object],
+) -> dict[str, object]:
+    """Normalize empty optional arrays without filling missing required fields."""
+    normalized = dict(payload)
+    for field in ("definitions", "source_refs"):
+        if field in normalized and normalized[field] is None:
+            normalized[field] = []
+    return normalized
+
+
 def validate_generated_notes(
     generated: GeneratedNote,
     segments: object,
@@ -124,7 +143,7 @@ def validate_generated_notes(
     include_definitions: bool = True,
 ) -> GeneratedNote:
     if not include_definitions and generated.definitions:
-        raise AIInvalidOutput
+        raise AIInvalidOutput(diagnostic="definitions_not_allowed")
     if not generated.source_refs:
         return generated
     intervals: list[tuple[float, float]] = []
@@ -147,13 +166,13 @@ def validate_generated_notes(
                 continue
             intervals.append((float(start), float(end)))
     if not intervals:
-        raise AIInvalidOutput
+        raise AIInvalidOutput(diagnostic="source_refs_without_segments")
     for ref in generated.source_refs:
         if not any(
             start <= ref.start_seconds and ref.end_seconds <= end
             for start, end in intervals
         ):
-            raise AIInvalidOutput
+            raise AIInvalidOutput(diagnostic="source_refs_out_of_bounds")
     return generated
 
 
@@ -165,6 +184,9 @@ async def generate_notes_with_provider(
     settings: Settings,
     provider: TextGenerationProvider | None = None,
     include_definitions: bool = True,
+    usage_service: AiUsageService | None = None,
+    user_id: UUID | None = None,
+    idempotency_key: str | None = None,
 ) -> GeneratedNote:
     active_provider = provider or get_ai_provider(settings)
     prompt = build_notes_prompt(
@@ -173,13 +195,34 @@ async def generate_notes_with_provider(
         transcript_segments,
         include_definitions=include_definitions,
     )
-    generated = await generate_structured_output(
-        active_provider,
-        prompt=prompt,
-        schema=GeneratedNote,
+    accounting = make_accounted_call(
+        usage_service,
+        user_id,
+        "notes",
+        idempotency_key,
         system_prompt=NOTES_SYSTEM_PROMPT,
-        timeout_seconds=settings.ai_timeout_seconds,
-        temperature=settings.ai_temperature,
+        prompt=prompt,
+    )
+
+    async def invoke(before_call):
+        return await generate_with_timeout(
+            active_provider,
+            prompt,
+            system_prompt=NOTES_SYSTEM_PROMPT,
+            json_schema=pydantic_to_groq_schema(GeneratedNote),
+            json_schema_name="GeneratedNote",
+            timeout_seconds=settings.ai_timeout_seconds,
+            temperature=settings.ai_temperature,
+            before_call=before_call,
+        )
+
+    raw_result = await execute_accounted_ai_call(accounting, invoke)
+    if not isinstance(raw_result, AIResult):
+        raise AIInvalidOutput
+    generated = parse_structured_output(
+        raw_result.content,
+        GeneratedNote,
+        normalize_payload=normalize_generated_note_payload,
     )
     return validate_generated_notes(
         generated,

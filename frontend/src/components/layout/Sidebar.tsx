@@ -1,28 +1,5 @@
 import { NavLink } from 'react-router-dom';
-import { env } from '../../config/env';
-
-interface NavItem {
-  label: string;
-  to: string;
-  ownerTag?: string;
-}
-
-const CORE_LINKS: NavItem[] = [
-  { label: 'Dashboard', to: '/dashboard' },
-  { label: 'Profile', to: '/profile' },
-];
-
-const CONTENT_LINKS: NavItem[] = [
-  { label: 'Subjects', to: '/subjects', ownerTag: 'T2' },
-];
-
-const LEARNING_LINKS: NavItem[] = [
-  { label: 'AI Tutor', to: '/tutor', ownerTag: 'T3' },
-  { label: 'Quizzes', to: '/quizzes', ownerTag: 'T3' },
-  { label: 'Flashcards', to: '/flashcards', ownerTag: 'T3' },
-  { label: 'Revision Planner', to: '/revision', ownerTag: 'T3' },
-  { label: 'Analytics', to: '/analytics', ownerTag: 'T3' },
-];
+import { navigationGroups, profileNavItem } from './navigation';
 
 export interface SidebarProps {
   isOpen: boolean;
@@ -30,36 +7,10 @@ export interface SidebarProps {
 }
 
 export function Sidebar({ isOpen, onNavigate }: SidebarProps) {
-  const renderSection = (heading: string, items: NavItem[]) => (
-    <div className="cs-nav__section">
-      <div className="cs-nav__label">{heading}</div>
-      <ul className="cs-nav__list">
-        {items.map((item) => (
-          <li key={item.to}>
-            <NavLink
-              to={item.to}
-              onClick={onNavigate}
-              className={({ isActive }) =>
-                ['cs-nav__link', isActive ? 'cs-nav__link--active' : '']
-                  .filter(Boolean)
-                  .join(' ')
-              }
-            >
-              <span>{item.label}</span>
-              {item.ownerTag && (
-                <span
-                  className="cs-nav__owner-tag"
-                  title={`Owned by Teammate ${item.ownerTag.slice(1)}`}
-                >
-                  {item.ownerTag}
-                </span>
-              )}
-            </NavLink>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
+  const linkClass = ({ isActive }: { isActive: boolean }) =>
+    ['cs-nav__link', isActive ? 'cs-nav__link--active' : '']
+      .filter(Boolean)
+      .join(' ');
 
   return (
     <aside
@@ -75,16 +26,50 @@ export function Sidebar({ isOpen, onNavigate }: SidebarProps) {
       </NavLink>
 
       <nav aria-label="Main menu">
-        {renderSection('Overview', CORE_LINKS)}
-        {renderSection('Course Content', CONTENT_LINKS)}
-        {renderSection('AI Practice & Progress', LEARNING_LINKS)}
+        {navigationGroups.map((group) => (
+          <div className="cs-nav__section" key={group.label}>
+            <div className="cs-nav__label">{group.label}</div>
+            <ul className="cs-nav__list">
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <li key={item.to}>
+                    <NavLink
+                      to={item.to}
+                      end={item.end}
+                      onClick={onNavigate}
+                      className={linkClass}
+                    >
+                      <Icon className="cs-nav__icon" aria-hidden="true" />
+                      <span>{item.label}</span>
+                    </NavLink>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ))}
+
+        <div className="cs-nav__section">
+          <div className="cs-nav__label">Account</div>
+          <ul className="cs-nav__list">
+            <li>
+              <NavLink
+                to={profileNavItem.to}
+                onClick={onNavigate}
+                className={linkClass}
+              >
+                <profileNavItem.icon className="cs-nav__icon" aria-hidden="true" />
+                <span>{profileNavItem.label}</span>
+              </NavLink>
+            </li>
+          </ul>
+        </div>
       </nav>
 
       <div className="cs-sidebar__footer">
         <div className="cs-field__hint">
-          {env.useMockData
-            ? 'Mock mode enabled. Demo data is labelled.'
-            : 'Connected to configured API base URL.'}
+          Your subjects, notes, and progress stay private to your account.
         </div>
       </div>
     </aside>

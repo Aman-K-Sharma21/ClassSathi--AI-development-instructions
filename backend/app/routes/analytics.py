@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_current_user
 from app.core.exceptions import APIError
+from app.core.rate_limit import enforce_rate_limit
 from app.database import get_db
 from app.models import User
 from app.schemas.analytics import (
@@ -39,7 +40,7 @@ from app.services.analytics_service import (
     get_learning_analytics,
 )
 
-router = APIRouter(tags=["Analytics"])
+router = APIRouter(tags=["Analytics"], dependencies=[Depends(enforce_rate_limit)])
 
 
 @router.get(

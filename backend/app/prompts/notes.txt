@@ -18,12 +18,14 @@ Output rules:
   explanation of the main concepts, important points, and key takeaways.
 - "key_points" is a non-empty array of strings with the main concepts,
   important points, key takeaways, and relevant examples from the transcript.
-- "definitions" is an array of objects with "term" and "definition" strings.
-  __DEFINITIONS_INSTRUCTION__
-- "source_refs" is an array of objects with "start_seconds" and "end_seconds"
-  numbers taken from the timestamped segments. Return an empty array when no
-  timestamped segments are available. Each end_seconds must be greater than
-  start_seconds and must stay within the segment bounds.
+- "definitions" is an array of objects with only "term" and "definition"
+  strings. __DEFINITIONS_INSTRUCTION__
+- "source_refs" is an array of objects with only "start_seconds" and
+  "end_seconds" numbers taken from the timestamped segments. Return an empty
+  array when no timestamped segments are available. Each end_seconds must be
+  greater than start_seconds. Each source reference must fit entirely inside
+  ONE timestamped segment listed below. Never span multiple segments or gaps,
+  and never extend beyond a segment's start or end.
 
 Lecture title:
 __LECTURE_TITLE__

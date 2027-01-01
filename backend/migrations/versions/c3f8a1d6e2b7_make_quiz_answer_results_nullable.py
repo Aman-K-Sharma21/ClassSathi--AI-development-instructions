@@ -16,18 +16,17 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.alter_column(
-        "quiz_answers",
-        "is_correct",
-        existing_type=sa.Boolean(),
-        nullable=True,
-    )
-    op.alter_column(
-        "quiz_answers",
-        "points_awarded",
-        existing_type=sa.Numeric(precision=6, scale=2),
-        nullable=True,
-    )
+    with op.batch_alter_table("quiz_answers") as batch_op:
+        batch_op.alter_column(
+            "is_correct",
+            existing_type=sa.Boolean(),
+            nullable=True,
+        )
+        batch_op.alter_column(
+            "points_awarded",
+            existing_type=sa.Numeric(precision=6, scale=2),
+            nullable=True,
+        )
 
 
 def downgrade() -> None:
@@ -43,15 +42,14 @@ def downgrade() -> None:
             "WHERE points_awarded IS NULL"
         )
     )
-    op.alter_column(
-        "quiz_answers",
-        "is_correct",
-        existing_type=sa.Boolean(),
-        nullable=False,
-    )
-    op.alter_column(
-        "quiz_answers",
-        "points_awarded",
-        existing_type=sa.Numeric(precision=6, scale=2),
-        nullable=False,
-    )
+    with op.batch_alter_table("quiz_answers") as batch_op:
+        batch_op.alter_column(
+            "is_correct",
+            existing_type=sa.Boolean(),
+            nullable=False,
+        )
+        batch_op.alter_column(
+            "points_awarded",
+            existing_type=sa.Numeric(precision=6, scale=2),
+            nullable=False,
+        )

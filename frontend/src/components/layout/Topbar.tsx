@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { env } from '../../config/env';
 import { useAuth } from '../../context/AuthContext';
@@ -18,8 +19,32 @@ function getInitials(name: string): string {
 export function Topbar({ isSidebarOpen = false, onToggleSidebar }: TopbarProps) {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
+  const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false);
+  const accountRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isAccountMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        accountRef.current &&
+        !accountRef.current.contains(event.target as Node)
+      ) {
+        setIsAccountMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIsAccountMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isAccountMenuOpen]);
 
   const handleLogout = async () => {
+    setIsAccountMenuOpen(false);
     await logout();
     navigate('/login', { replace: true });
   };
@@ -54,9 +79,38 @@ export function Topbar({ isSidebarOpen = false, onToggleSidebar }: TopbarProps) 
             <span>{user.display_name}</span>
           </Link>
         )}
-        <Button variant="secondary" size="sm" onClick={handleLogout}>
-          Sign out
-        </Button>
+        <div className="cs-topbar__account" ref={accountRef}>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => setIsAccountMenuOpen((open) => !open)}
+            aria-label="Account menu"
+            aria-haspopup="menu"
+            aria-expanded={isAccountMenuOpen}
+          >
+            Account
+          </Button>
+          {isAccountMenuOpen && (
+            <div role="menu" aria-label="Account menu" className="cs-account-menu">
+              <Link
+                to="/profile"
+                role="menuitem"
+                className="cs-account-menu__item"
+                onClick={() => setIsAccountMenuOpen(false)}
+              >
+                Profile
+              </Link>
+              <button
+                type="button"
+                role="menuitem"
+                className="cs-account-menu__item"
+                onClick={handleLogout}
+              >
+                Sign out
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     </header>
   );

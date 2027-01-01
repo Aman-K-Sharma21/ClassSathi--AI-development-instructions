@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings, get_settings
 from app.core.dependencies import get_current_user
 from app.core.exceptions import APIError
+from app.core.rate_limit import enforce_rate_limit
 from app.database import get_db
 from app.models import Quiz, QuizAttempt, User
 from app.schemas.quiz import (
@@ -36,6 +37,8 @@ from app.services.ai_service import (
     AIProviderNotConfigured,
     AIRateLimited,
     AITimeout,
+    AIUsageLimitExceeded,
+    AIUsageUnavailable,
 )
 from app.services.quiz_service import (
     QuizAttemptAlreadySubmitted,
@@ -57,7 +60,7 @@ from app.services.quiz_service import (
 )
 from app.services.quiz_grading_service import QuizGradingError
 
-router = APIRouter(tags=["Quizzes"])
+router = APIRouter(tags=["Quizzes"], dependencies=[Depends(enforce_rate_limit)])
 
 
 @router.post(
@@ -121,6 +124,24 @@ def generate_quiz_route(
             504,
             "provider_timeout",
             "The AI provider timed out.",
+        ) from None
+    except AIUsageLimitExceeded as exc:
+        headers = {}
+        if exc.retry_after_seconds is not None:
+            headers["Retry-After"] = str(
+                max(1, math.ceil(exc.retry_after_seconds))
+            )
+        raise APIError(
+            429,
+            "ai_usage_limit_exceeded",
+            "The AI usage limit was reached. Please try again later.",
+            headers=headers,
+        ) from None
+    except AIUsageUnavailable:
+        raise APIError(
+            503,
+            "ai_usage_unavailable",
+            "AI usage accounting is temporarily unavailable.",
         ) from None
     except AIProviderNotConfigured:
         raise _provider_unavailable() from None

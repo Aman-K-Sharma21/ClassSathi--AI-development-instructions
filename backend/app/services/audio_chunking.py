@@ -10,6 +10,7 @@ import tempfile
 from typing import Generator
 
 from app.config import Settings
+from app.services.media_subprocess import MediaSubprocessError, run_media_subprocess
 from app.services.transcription import (
     TranscriptionAudioMetadata,
     TranscriptionEmptyResult,
@@ -58,7 +59,10 @@ def prepare_audio_chunks(
     if file_size <= maximum_bytes:
         duration = audio.duration_seconds
         if duration is None or duration <= 0:
-            duration = _probe_duration(audio_file)
+            duration = _probe_duration(
+                audio_file,
+                timeout_seconds=settings.media_probe_timeout_seconds,
+            )
         yield (
             AudioChunk(
                 path=audio_file,
@@ -72,7 +76,10 @@ def prepare_audio_chunks(
 
     if not audio_file.is_file() or audio_file.is_symlink():
         raise TranscriptionPreparationError
-    duration = _probe_duration(audio_file)
+    duration = _probe_duration(
+        audio_file,
+        timeout_seconds=settings.media_probe_timeout_seconds,
+    )
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise TranscriptionPreparationError
@@ -91,6 +98,7 @@ def prepare_audio_chunks(
                 temporary_root,
                 duration,
                 maximum_bytes,
+                timeout_seconds=settings.media_chunk_timeout_seconds,
             )
             yield chunks
     except TranscriptionPreparationError:
@@ -172,6 +180,8 @@ def _create_chunks(
     output_directory: Path,
     duration: float,
     maximum_bytes: int,
+    *,
+    timeout_seconds: float = 120.0,
 ) -> tuple[AudioChunk, ...]:
     chunks: list[AudioChunk] = []
     previous_end = 0.0
@@ -207,13 +217,11 @@ def _create_chunks(
             str(destination),
         ]
         try:
-            result = subprocess.run(
+            result = run_media_subprocess(
                 command,
-                capture_output=True,
-                check=False,
-                timeout=120,
+                timeout_seconds=timeout_seconds,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except MediaSubprocessError:
             raise TranscriptionPreparationError from None
         if result.returncode != 0:
             raise TranscriptionPreparationError
@@ -237,12 +245,16 @@ def _create_chunks(
     return tuple(chunks)
 
 
-def _probe_duration(audio_file: Path) -> float:
+def _probe_duration(
+    audio_file: Path,
+    *,
+    timeout_seconds: float = 15.0,
+) -> float:
     ffprobe = shutil.which("ffprobe")
     if ffprobe is None:
         raise TranscriptionPreparationError
     try:
-        result = subprocess.run(
+        result = run_media_subprocess(
             [
                 ffprobe,
                 "-v",
@@ -253,13 +265,10 @@ def _probe_duration(audio_file: Path) -> float:
                 "default=noprint_wrappers=1:nokey=1",
                 str(audio_file),
             ],
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=15,
+            timeout_seconds=timeout_seconds,
         )
         duration = float(result.stdout.strip()) if result.returncode == 0 else 0.0
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (MediaSubprocessError, ValueError):
         raise TranscriptionPreparationError from None
     if not math.isfinite(duration) or duration <= 0:
         raise TranscriptionPreparationError

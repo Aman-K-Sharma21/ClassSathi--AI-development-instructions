@@ -1,11 +1,12 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
-from app.core.dependencies import get_audio_storage, get_current_user
+from app.core.dependencies import get_audio_storage, get_current_user, validate_audio_multipart
+from app.core.rate_limit import enforce_rate_limit
 from app.core.exceptions import APIError
 from app.database import get_db
 from app.models import Lecture, User
@@ -56,7 +57,7 @@ from app.services.lecture_service import (
     upload_lecture_audio,
 )
 
-router = APIRouter(tags=["Lectures"])
+router = APIRouter(tags=["Lectures"], dependencies=[Depends(enforce_rate_limit)])
 
 
 @router.post(
@@ -147,6 +148,8 @@ def get_lecture_route(
 )
 def get_lecture_processing_route(
     lecture_id: UUID,
+    request: Request,
+    _: None = Depends(enforce_rate_limit),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> LectureProcessingResponseEnvelope:
@@ -253,6 +256,9 @@ def delete_lecture_route(
 )
 def upload_lecture_audio_route(
     lecture_id: UUID,
+    request: Request,
+    _multipart_check: None = Depends(validate_audio_multipart),
+    _: None = Depends(enforce_rate_limit),
     file: UploadFile = File(...),
     language: LectureLanguage | None = Form(default=None),
     db: Session = Depends(get_db),

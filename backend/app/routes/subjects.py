@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_audio_storage, get_current_user
+from app.core.rate_limit import enforce_rate_limit
 from app.core.exceptions import APIError
 from app.database import get_db
 from app.models import User
@@ -30,7 +31,11 @@ from app.services.subject_service import (
     update_subject,
 )
 
-router = APIRouter(prefix="/subjects", tags=["Subjects"])
+router = APIRouter(
+    prefix="/subjects",
+    tags=["Subjects"],
+    dependencies=[Depends(enforce_rate_limit)],
+)
 
 
 @router.post(
@@ -71,6 +76,7 @@ def create_subject_route(
 def list_subjects_route(
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
+    _: None = Depends(enforce_rate_limit),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> SubjectListResponse:

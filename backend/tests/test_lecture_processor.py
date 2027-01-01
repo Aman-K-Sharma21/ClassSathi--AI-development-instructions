@@ -71,10 +71,12 @@ class SuccessfulAIProvider:
         *,
         system_prompt: str | None = None,
         json_mode: bool = False,
+        json_schema: dict[str, object] | None = None,
+        json_schema_name: str = "schema",
         model: str | None = None,
         temperature: float | None = None,
     ) -> AIResult:
-        del prompt, system_prompt, json_mode, model, temperature
+        del prompt, system_prompt, json_mode, json_schema, json_schema_name, model, temperature
         return AIResult(
             content=json.dumps(
                 {

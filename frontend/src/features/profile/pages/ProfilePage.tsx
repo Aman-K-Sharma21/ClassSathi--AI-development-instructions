@@ -97,7 +97,7 @@ export function ProfilePage() {
   return (
     <div>
       <PageHeader
-        title="Profile"
+        title={user.display_name}
         description="View your account details and edit your display name or timezone."
         actions={
           <Button

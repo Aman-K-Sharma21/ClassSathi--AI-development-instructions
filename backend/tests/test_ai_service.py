@@ -23,6 +23,7 @@ from app.services.ai_service import (
     generate_with_timeout,
     get_ai_provider,
     parse_structured_output,
+    pydantic_to_groq_schema,
 )
 
 
@@ -40,6 +41,7 @@ def _settings(**overrides: object) -> Settings:
         "_env_file": None,
         "groq_api_key": SecretStr("fake-test-key"),
         "ai_provider": "groq",
+        "groq_enabled": True,
         "transcription_external_processing_enabled": True,
     }
     values.update(overrides)
@@ -88,8 +90,10 @@ def test_groq_provider_requests_json_and_parses_structured_output() -> None:
     assert note.summary == "Cells are the basic units of life."
     assert received["url"] == "https://api.groq.com/openai/v1/chat/completions"
     assert "Bearer fake-test-key" in received["headers"]["authorization"]
-    assert payload["response_format"] == {"type": "json_object"}
-    assert payload["model"] == "llama-3.3-70b-versatile"
+    assert payload["response_format"]["type"] == "json_schema"
+    assert payload["response_format"]["json_schema"]["strict"] is True
+    assert payload["response_format"]["json_schema"]["name"] == "GeneratedNote"
+    assert payload["model"] == "openai/gpt-oss-20b"
     assert payload["temperature"] == 0.0
     assert payload["messages"][0]["role"] == "system"
     assert payload["messages"][1]["content"] == "Generate notes."
@@ -143,10 +147,12 @@ def test_provider_timeout_from_slow_provider_becomes_ai_timeout() -> None:
             *,
             system_prompt: str | None = None,
             json_mode: bool = False,
+            json_schema: dict[str, object] | None = None,
+            json_schema_name: str = "schema",
             model: str | None = None,
             temperature: float | None = None,
         ) -> AIResult:
-            del prompt, system_prompt, json_mode, model, temperature
+            del prompt, system_prompt, json_mode, json_schema, json_schema_name, model, temperature
             await asyncio.sleep(0.05)
             return AIResult(content="{}", provider=self.provider_name)
 
@@ -184,22 +190,40 @@ def test_http_timeout_and_status_errors_are_mapped() -> None:
         return httpx.Response(503)
 
     async def rejected_handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(400)
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": "invalid_request_error",
+                    "type": "invalid_request_error",
+                    "param": "response_format",
+                    "message": "secret raw response text must never appear",
+                }
+            },
+        )
 
     async def malformed_handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"not json")
 
     with pytest.raises(AITimeout):
         make_provider(timeout_handler)
-    with pytest.raises(AIAuthenticationError):
+    with pytest.raises(AIAuthenticationError) as authentication:
         make_provider(unauthorized_handler)
+    assert authentication.value.status_code == 401
+    assert authentication.value.diagnostic == "authentication_failed"
     with pytest.raises(AIRateLimited) as limited:
         make_provider(rate_limited_handler)
     assert limited.value.retry_after_seconds == 7
-    with pytest.raises(AIProviderUnavailable):
+    assert limited.value.status_code == 429
+    with pytest.raises(AIProviderUnavailable) as unavailable:
         make_provider(server_error_handler)
-    with pytest.raises(AIProviderRejected):
+    assert unavailable.value.status_code == 503
+    with pytest.raises(AIProviderRejected) as rejected:
         make_provider(rejected_handler)
+    assert rejected.value.status_code == 400
+    assert rejected.value.diagnostic == "strict_schema_rejected"
+    assert "secret" not in str(rejected.value)
+    assert "message" not in str(rejected.value)
     with pytest.raises(AIInvalidOutput):
         make_provider(malformed_handler)
 
@@ -239,6 +263,109 @@ def test_provider_factory_fails_closed_and_mock_is_labeled() -> None:
 
     assert result.provider == "mock"
     assert "MOCK ONLY" in result.content
+
+
+def test_default_ai_model_is_gpt_oss_20b_and_env_override_is_preserved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(_env_file=None)
+    assert settings.ai_model == "openai/gpt-oss-20b"
+
+    monkeypatch.setenv("AI_MODEL", "openai/custom-model")
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+    try:
+        overridden = get_settings()
+        assert overridden.ai_model == "openai/custom-model"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_generated_note_schema_is_strict_and_preserves_numeric_application_bounds() -> None:
+    schema = pydantic_to_groq_schema(GeneratedNote)
+
+    assert schema["type"] == "object"
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == {
+        "summary",
+        "key_points",
+        "definitions",
+        "source_refs",
+    }
+    assert "title" not in schema
+    assert "default" not in schema
+
+    source_refs = schema["properties"]["source_refs"]
+    assert source_refs["type"] == "array"
+    item_schema = source_refs["items"]
+    assert item_schema["type"] == "object"
+    assert item_schema["additionalProperties"] is False
+    assert item_schema["required"] == ["start_seconds", "end_seconds"]
+    assert item_schema["properties"]["start_seconds"]["minimum"] == 0
+    assert "exclusiveMinimum" in item_schema["properties"]["end_seconds"]
+
+    with pytest.raises(AIInvalidOutput):
+        parse_structured_output(
+            json.dumps(
+                {
+                    "summary": "Summary",
+                    "key_points": ["Point"],
+                    "definitions": [],
+                    "source_refs": [{"start_seconds": 4, "end_seconds": 2}],
+                }
+            ),
+            GeneratedNote,
+        )
+
+
+def test_runtime_environment_groq_settings_are_loaded_safely(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GROQ_API_KEY", "runtime-only-test-key")
+    monkeypatch.setenv("GROQ_ENABLED", "true")
+    monkeypatch.setenv("AI_PROVIDER", "groq")
+    monkeypatch.setenv("TRANSCRIPTION_PROVIDER", "groq")
+    monkeypatch.setenv("TRANSCRIPTION_EXTERNAL_PROCESSING_ENABLED", "true")
+    monkeypatch.setenv("GROQ_FREE_TIER_CONFIRMED", "true")
+    monkeypatch.setenv("GROQ_DAILY_AUDIO_SECONDS_BUDGET", "180")
+    monkeypatch.setenv("AI_USAGE_ACCOUNTING_ENABLED", "true")
+
+    settings = Settings(_env_file=None)
+    status = settings.groq_configuration_status()
+
+    assert settings.groq_api_key is not None
+    assert settings.groq_enabled is True
+    assert settings.ai_provider == "groq"
+    assert settings.transcription_provider == "groq"
+    assert settings.transcription_external_processing_enabled is True
+    assert status["groq_key_configured"] is True
+    assert "runtime-only-test-key" not in repr(status)
+
+
+@pytest.mark.parametrize(
+    ("schema_name", "expected_field"),
+    [
+        ("GeneratedTutorAnswer", "answer"),
+        ("GeneratedQuiz", "questions"),
+        ("GeneratedFlashcards", "cards"),
+        ("GeneratedNote", "summary"),
+    ],
+)
+def test_mock_structured_output_supports_schema_names_without_crashing(
+    schema_name: str,
+    expected_field: str,
+) -> None:
+    provider = MockTextGenerationProvider()
+    result = asyncio.run(
+        provider.generate(
+            "test prompt",
+            json_schema={"type": "object"},
+            json_schema_name=schema_name,
+        )
+    )
+    payload = json.loads(result.content)
+    assert expected_field in payload
 
 
 def test_configured_groq_is_blocked_when_external_processing_is_disabled() -> None:
@@ -286,6 +413,20 @@ def test_groq_without_api_key_fails_safely() -> None:
         get_ai_provider(settings)
 
     assert "fake-test-key" not in str(error.value)
+
+
+def test_groq_text_generation_requires_explicit_enablement() -> None:
+    settings = _settings(groq_enabled=False)
+
+    with pytest.raises(AIProviderNotConfigured, match="GROQ_ENABLED=true"):
+        get_ai_provider(settings)
+
+
+def test_groq_text_generation_requires_usage_accounting() -> None:
+    settings = _settings(ai_usage_accounting_enabled=False)
+
+    with pytest.raises(AIProviderNotConfigured, match="AI_USAGE_ACCOUNTING_ENABLED=true"):
+        get_ai_provider(settings)
 
 
 def test_disabled_provider_and_disabled_external_processing_make_no_request() -> None:

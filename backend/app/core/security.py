@@ -36,6 +36,12 @@ def hash_refresh_token(token: str) -> str:
     return sha256(token.encode("utf-8")).hexdigest()
 
 
+def hash_password_reset_token(token: str) -> str:
+    if not token:
+        raise ValueError("password reset token must not be blank")
+    return sha256(token.encode("utf-8")).hexdigest()
+
+
 def create_access_token(
     subject: UUID | str,
     settings: Settings | None = None,

@@ -20,6 +20,7 @@ export function RegisterPage() {
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [timezone, setTimezone] = useState(detectTimezone);
   const [formError, setFormError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
@@ -51,6 +52,11 @@ export function RegisterPage() {
     }
     if (!password) {
       nextFieldErrors.password = 'Password is required.';
+    }
+    if (!confirmPassword) {
+      nextFieldErrors.confirm_password = 'Confirm your password.';
+    } else if (confirmPassword !== password) {
+      nextFieldErrors.confirm_password = 'Passwords do not match.';
     }
     if (Object.keys(nextFieldErrors).length > 0) {
       setFieldErrors(nextFieldErrors);
@@ -110,6 +116,7 @@ export function RegisterPage() {
             )}
 
             <Input
+              id="register-name"
               label="Display name"
               type="text"
               name="display_name"
@@ -122,6 +129,7 @@ export function RegisterPage() {
             />
 
             <Input
+              id="register-email"
               label="Email"
               type="email"
               name="email"
@@ -134,6 +142,7 @@ export function RegisterPage() {
             />
 
             <Input
+              id="register-password"
               label="Password"
               type="password"
               name="password"
@@ -143,6 +152,19 @@ export function RegisterPage() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               error={fieldErrors.password}
+              required
+            />
+
+            <Input
+              id="register-confirm-password"
+              label="Confirm password"
+              type="password"
+              name="confirm_password"
+              autoComplete="new-password"
+              placeholder="Re-enter your passphrase"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              error={fieldErrors.confirm_password}
               required
             />
 

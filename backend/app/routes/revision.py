@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_current_user
 from app.core.exceptions import APIError
+from app.core.rate_limit import enforce_rate_limit
 from app.database import get_db
 from app.models import User
 from app.schemas.revision import (
@@ -38,7 +39,7 @@ from app.services.revision_planner import (
     update_revision_task_status,
 )
 
-router = APIRouter(tags=["Revision"])
+router = APIRouter(tags=["Revision"], dependencies=[Depends(enforce_rate_limit)])
 
 
 @router.post(

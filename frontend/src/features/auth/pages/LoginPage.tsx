@@ -98,6 +98,7 @@ export function LoginPage() {
             )}
 
             <Input
+              id="login-email"
               label="Email"
               type="email"
               name="email"
@@ -110,6 +111,7 @@ export function LoginPage() {
             />
 
             <Input
+              id="login-password"
               label="Password"
               type="password"
               name="password"

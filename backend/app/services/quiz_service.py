@@ -34,9 +34,17 @@ from app.schemas.quiz import (
 )
 from app.services.ai_service import (
     AIInvalidOutput,
+    AIResult,
     TextGenerationProvider,
-    generate_structured_output,
+    generate_with_timeout,
     get_ai_provider,
+    parse_structured_output,
+    pydantic_to_groq_schema,
+)
+from app.services.ai_usage_service import (
+    AiUsageService,
+    execute_accounted_ai_call,
+    make_accounted_call,
 )
 from app.services.quiz_grading_service import (
     QuestionGradingData,
@@ -289,6 +297,9 @@ async def generate_quiz_with_provider(
     difficulty: QuizDifficulty = "mixed",
     question_types: list[str] | None = None,
     provider: TextGenerationProvider | None = None,
+    usage_service: AiUsageService | None = None,
+    user_id: UUID | None = None,
+    idempotency_key: str | None = None,
 ) -> GeneratedQuiz:
     active_provider = provider or get_ai_provider(settings)
     prompt = build_quiz_prompt(
@@ -299,14 +310,31 @@ async def generate_quiz_with_provider(
         difficulty=difficulty,
         question_types=question_types,
     )
-    generated = await generate_structured_output(
-        active_provider,
-        prompt=prompt,
-        schema=GeneratedQuiz,
+    accounting = make_accounted_call(
+        usage_service,
+        user_id,
+        "quiz",
+        idempotency_key,
         system_prompt=QUIZ_SYSTEM_PROMPT,
-        timeout_seconds=settings.ai_timeout_seconds,
-        temperature=settings.ai_temperature,
+        prompt=prompt,
     )
+
+    async def invoke(before_call):
+        return await generate_with_timeout(
+            active_provider,
+            prompt,
+            system_prompt=QUIZ_SYSTEM_PROMPT,
+            json_schema=pydantic_to_groq_schema(GeneratedQuiz),
+            json_schema_name="GeneratedQuiz",
+            timeout_seconds=settings.ai_timeout_seconds,
+            temperature=settings.ai_temperature,
+            before_call=before_call,
+        )
+
+    raw_result = await execute_accounted_ai_call(accounting, invoke)
+    if not isinstance(raw_result, AIResult):
+        raise AIInvalidOutput
+    generated = parse_structured_output(raw_result.content, GeneratedQuiz)
     return validate_generated_quiz(
         generated,
         transcript_segments,
@@ -877,6 +905,8 @@ def generate_quiz(
             difficulty=request.difficulty,
             question_types=request.question_types,
             provider=provider,
+            usage_service=AiUsageService(db, settings),
+            user_id=user_id,
         )
     )
     return persist_generated_quiz(

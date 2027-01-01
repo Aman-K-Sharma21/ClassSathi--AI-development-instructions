@@ -24,7 +24,7 @@ function parseBooleanFlag(value: string | undefined, fallback: boolean): boolean
 
 export const env = {
   apiBaseUrl: normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL),
-  useMockData: parseBooleanFlag(import.meta.env.VITE_USE_MOCK_DATA, true),
+  useMockData: parseBooleanFlag(import.meta.env.VITE_USE_MOCK_DATA, false),
 } as const;
 
 export type AppEnv = typeof env;

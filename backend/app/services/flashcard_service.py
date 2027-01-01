@@ -27,9 +27,17 @@ from app.schemas.flashcard import (
 )
 from app.services.ai_service import (
     AIInvalidOutput,
+    AIResult,
     TextGenerationProvider,
-    generate_structured_output,
+    generate_with_timeout,
     get_ai_provider,
+    parse_structured_output,
+    pydantic_to_groq_schema,
+)
+from app.services.ai_usage_service import (
+    AiUsageService,
+    execute_accounted_ai_call,
+    make_accounted_call,
 )
 
 FLASHCARDS_SYSTEM_PROMPT = (
@@ -249,6 +257,9 @@ async def generate_flashcards_with_provider(
     settings: Settings,
     card_count: int = DEFAULT_FLASHCARDS,
     provider: TextGenerationProvider | None = None,
+    usage_service: AiUsageService | None = None,
+    user_id: UUID | None = None,
+    idempotency_key: str | None = None,
 ) -> GeneratedFlashcards:
     active_provider = provider or get_ai_provider(settings)
     prompt = build_flashcards_prompt(
@@ -257,14 +268,31 @@ async def generate_flashcards_with_provider(
         transcript_segments,
         card_count=card_count,
     )
-    generated = await generate_structured_output(
-        active_provider,
-        prompt=prompt,
-        schema=GeneratedFlashcards,
+    accounting = make_accounted_call(
+        usage_service,
+        user_id,
+        "flashcards",
+        idempotency_key,
         system_prompt=FLASHCARDS_SYSTEM_PROMPT,
-        timeout_seconds=settings.ai_timeout_seconds,
-        temperature=settings.ai_temperature,
+        prompt=prompt,
     )
+
+    async def invoke(before_call):
+        return await generate_with_timeout(
+            active_provider,
+            prompt,
+            system_prompt=FLASHCARDS_SYSTEM_PROMPT,
+            json_schema=pydantic_to_groq_schema(GeneratedFlashcards),
+            json_schema_name="GeneratedFlashcards",
+            timeout_seconds=settings.ai_timeout_seconds,
+            temperature=settings.ai_temperature,
+            before_call=before_call,
+        )
+
+    raw_result = await execute_accounted_ai_call(accounting, invoke)
+    if not isinstance(raw_result, AIResult):
+        raise AIInvalidOutput
+    generated = parse_structured_output(raw_result.content, GeneratedFlashcards)
     return validate_generated_flashcards(
         generated,
         transcript_segments,
@@ -414,6 +442,8 @@ def generate_flashcards(
             settings=settings,
             card_count=request.count,
             provider=provider,
+            usage_service=AiUsageService(db, settings),
+            user_id=user_id,
         )
     )
     return persist_generated_flashcards(

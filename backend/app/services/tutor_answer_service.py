@@ -17,9 +17,17 @@ from app.schemas.tutor import (
 from app.services.ai_service import (
     AIExternalProcessingDisabled,
     AIInvalidOutput,
+    AIResult,
     TextGenerationProvider,
-    generate_structured_output,
+    generate_with_timeout,
     get_ai_provider,
+    parse_structured_output,
+    pydantic_to_groq_schema,
+)
+from app.services.ai_usage_service import (
+    AiUsageService,
+    execute_accounted_ai_call,
+    make_accounted_call,
 )
 from app.services.rag_service import (
     DEFAULT_TOP_K,
@@ -191,14 +199,33 @@ async def answer_lecture_question_async(
         for index, passage in enumerate(retrieval.passages, start=1)
     }
     prompt = build_tutor_prompt(cleaned_question, retrieval.passages)
-    try:
-        generated = await generate_structured_output(
+    accounting = make_accounted_call(
+        AiUsageService(db, settings),
+        user_id,
+        "tutor",
+        None,
+        system_prompt=TUTOR_SYSTEM_PROMPT,
+        prompt=prompt,
+    )
+
+    async def invoke(before_call):
+        return await generate_with_timeout(
             active_provider,
-            prompt=prompt,
-            schema=GeneratedTutorAnswer,
+            prompt,
             system_prompt=TUTOR_SYSTEM_PROMPT,
+            json_schema=pydantic_to_groq_schema(GeneratedTutorAnswer),
+            json_schema_name="GeneratedTutorAnswer",
             timeout_seconds=settings.ai_timeout_seconds,
             temperature=settings.ai_temperature,
+            before_call=before_call,
+        )
+
+    try:
+        raw_result = await execute_accounted_ai_call(accounting, invoke)
+        if not isinstance(raw_result, AIResult):
+            raise AIInvalidOutput
+        generated = parse_structured_output(
+            raw_result.content, GeneratedTutorAnswer
         )
     except AIInvalidOutput:
         raise TutorAnswerInvalid from None

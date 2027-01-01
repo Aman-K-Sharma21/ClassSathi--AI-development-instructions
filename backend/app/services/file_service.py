@@ -8,10 +8,13 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from typing import BinaryIO, Protocol
+from typing import BinaryIO, Callable, Protocol
 from uuid import UUID, uuid4
 
 from app.config import Settings
+from app.services.media_subprocess import MediaSubprocessError, run_media_subprocess
+
+from sqlalchemy.orm import Session
 
 _CHUNK_SIZE = 1024 * 1024
 _ORPHAN_DIRECTORY = ".orphaned-audio"
@@ -126,6 +129,20 @@ class AudioStorage(Protocol):
         lecture_id: UUID,
         reason: str,
     ) -> None: ...
+
+@dataclass(frozen=True)
+
+class AudioCleanupResult:
+    deleted_files: int = 0
+    deleted_manifests: int = 0
+    skipped_referenced: int = 0
+    failed: int = 0
+    limited: bool = False
+
+
+
+
+
 
 
 class LocalAudioStorage:
@@ -301,7 +318,7 @@ class LocalAudioStorage:
                 object_key,
                 owner_id=owner_id,
                 lecture_id=lecture_id,
-                allow_temporary=True,
+                allow_temporary=False,
             )
             self._ensure_private_directory(self.root)
             manifest_directory = self.root / _ORPHAN_DIRECTORY
@@ -461,20 +478,449 @@ class LocalAudioStorage:
             )
 
 
+    def record_deletion_intent(
+        self,
+        object_key: str,
+        *,
+        owner_id: UUID,
+        lecture_id: UUID,
+        reason: str,
+    ) -> str:
+        """Record a durable deletion-intent manifest and return its id.
+
+        Deletion intents must reference a finalized audio file, never a
+        temporary upload. Temporary uploads are rejected here so that a
+        deletion intent cannot be staged for a partial upload that may never
+        complete.
+        """
+        self._validate_object_key(
+            object_key,
+            owner_id=owner_id,
+            lecture_id=lecture_id,
+            allow_temporary=False,
+        )
+        try:
+            path = self._path_for_object_key(
+                object_key,
+                owner_id=owner_id,
+                lecture_id=lecture_id,
+            )
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise AudioStorageError
+        except OSError:
+            raise AudioStorageError from None
+        self._ensure_private_directory(self.root)
+        manifest_directory = self.root / _ORPHAN_DIRECTORY
+        self._ensure_private_directory(manifest_directory)
+        manifest = {
+            "object_key": object_key,
+            "owner_id": str(owner_id),
+            "lecture_id": str(lecture_id),
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+            "reason": reason,
+        }
+        final_name = f"{uuid4().hex}.json"
+        final_path = manifest_directory / final_name
+        temporary_path = manifest_directory / f".{uuid4().hex}.tmp"
+        descriptor = os.open(
+            temporary_path,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            0o600,
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                json.dump(manifest, output, separators=(",", ":"))
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary_path, final_path)
+        except (OSError, RuntimeError, ValueError):
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise AudioStorageError from None
+        return final_name
+
+
+    def discard_deletion_intent(
+        self,
+        manifest_id: str,
+    ) -> None:
+        """Remove a deletion-intent manifest if present."""
+        if not re.fullmatch(r"[0-9a-f]{32}\.json", manifest_id):
+            raise AudioStorageError
+        manifest_directory = self.root / _ORPHAN_DIRECTORY
+        manifest_path = manifest_directory / manifest_id
+        try:
+            manifest_path.unlink(missing_ok=True)
+        except OSError:
+            raise AudioStorageError from None
+
+    def stage_object_deletions(
+        self,
+        object_keys: list[tuple[str, UUID, UUID]],
+        *,
+        reason: str,
+    ) -> list[str]:
+        """Stage multiple object deletions and return their manifest IDs.
+
+        Each element of ``object_keys`` is ``(object_key, owner_id, lecture_id)``.
+        Intents that cannot be recorded are silently skipped; callers should
+        verify the returned manifest count matches the input count.
+        """
+        manifest_ids: list[str] = []
+        for object_key, owner_id, lecture_id in object_keys:
+            try:
+                manifest_id = self.record_deletion_intent(
+                    object_key,
+                    owner_id=owner_id,
+                    lecture_id=lecture_id,
+                    reason=reason,
+                )
+                manifest_ids.append(manifest_id)
+            except AudioStorageError:
+                pass
+        return manifest_ids
+
+    def finalize_deleted_objects(
+        self,
+        is_referenced: Callable[[str], bool] | None = None,
+        *,
+        now: datetime | None = None,
+        grace_seconds: int = 0,
+        batch_size: int = 200,
+        max_batches: int = 10,
+    ) -> AudioCleanupResult:
+        """Finalize staged deletions: delete files whose intents are mature.
+
+        This is the durable tail of the staged deletion lifecycle. Database
+        deletions must be committed *before* calling this method. Any file that
+        is still referenced by the database is preserved.
+        """
+        if is_referenced is None:
+
+            def _never_referenced(_: str) -> bool:
+                return False
+
+            is_referenced = _never_referenced
+        return self.cleanup_orphaned_files(
+            is_referenced,
+            now=now,
+            grace_seconds=grace_seconds,
+            batch_size=batch_size,
+            max_batches=max_batches,
+        )
+
+
+    def cleanup_orphaned_files(
+        self,
+        is_referenced,
+        *,
+        now=None,
+        grace_seconds=0,
+        batch_size=10,
+        max_batches=10,
+    ) -> AudioCleanupResult:
+        if now is None:
+            now = datetime.now(timezone.utc)
+        manifest_directory = self.root / _ORPHAN_DIRECTORY
+        manifests: list[Path] = sorted(manifest_directory.glob("*.json")) if manifest_directory.is_dir() else []
+        
+        # Collect all orphan candidates: manifests + direct audio files not in manifests
+        manifest_keys: set[str] = set()
+        for manifest_path in manifests:
+            try:
+                payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(payload.get("object_key"), str):
+                    manifest_keys.add(payload["object_key"])
+            except Exception:
+                pass
+        
+        # Walk storage tree for direct orphan files (.wav, .mp3, .m4a, .webm) not in manifests
+        direct_orphans: list[tuple[Path, str]] = []  # (path, object_key)
+        if self.root.is_dir():
+            for root, dirs, files in os.walk(self.root, followlinks=False):
+                root_path = Path(root)
+                # Skip manifest directory and its subdirectories
+                try:
+                    root_path.relative_to(manifest_directory)
+                    continue  # Inside manifest directory
+                except ValueError:
+                    pass
+                for filename in files:
+                    if filename.endswith((".wav", ".mp3", ".m4a", ".webm", ".uploading")):
+                        filepath = Path(root) / filename
+                        try:
+                            object_key = filepath.relative_to(self.root).as_posix()
+                        except ValueError:
+                            continue  # Outside storage root
+                        if object_key not in manifest_keys:
+                            direct_orphans.append((filepath, object_key))
+        
+        deleted_files = 0
+        deleted_manifests = 0
+        skipped_referenced = 0
+        failed = 0
+        limited = False
+        batches = 0
+        _work_remaining = False  # True when queue still has unprocessed entries after a batch
+
+        # Process manifests first. A manifest only consumes batch capacity
+        # when it results in a file deletion. Parse failures, missing fields,
+        # grace-period skips, referenced files, and other non-deletion outcomes
+        # are counted but do not by themselves consume a batch slot, so a single
+        # bad manifest cannot starve direct-orphan work.
+        while batches < max_batches:
+            if not manifests and not direct_orphans:
+                break
+            if not manifests:
+                break
+            deleted_in_manifest_batch = 0
+            window = manifests[:batch_size]
+            manifests = manifests[batch_size:]
+            for manifest_path in window:
+                try:
+                    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError, TypeError):
+                    failed += 1
+                    continue
+                object_key = payload.get("object_key")
+                if not isinstance(object_key, str):
+                    failed += 1
+                    continue
+                try:
+                    recorded_at = datetime.fromisoformat(payload["recorded_at"])
+                except (KeyError, TypeError, ValueError):
+                    failed += 1
+                    continue
+                if recorded_at.tzinfo is None:
+                    recorded_at = recorded_at.replace(tzinfo=timezone.utc)
+                age = (now - recorded_at).total_seconds()
+                if age < grace_seconds:
+                    continue
+                try:
+                    referenced = is_referenced(object_key)
+                except AudioStorageError:
+                    # Database failure; propagate so the caller knows cleanup
+                    # did not complete. Files and manifests are preserved because
+                    # no deletion was attempted.
+                    raise
+                except OSError:
+                    # Database session was invalidated by a concurrent rollback or
+                    # connection error. Treat as a transient failure and retry later.
+                    failed += 1
+                    continue
+                if referenced:
+                    # File is still referenced by the database. Preserve the file.
+                    skipped_referenced += 1  # count the preserved file
+                    # Stale deletion intents (reason starts with "lecture_" or
+                    # "subject_") are removed. Orphan records from previous
+                    # cleanup failures are preserved so they can be retried.
+                    reason = payload.get("reason", "")
+                    if isinstance(reason, str) and (
+                        reason.startswith("lecture_") or reason.startswith("subject_")
+                    ):
+                        try:
+                            manifest_path.unlink(missing_ok=True)
+                            deleted_manifests += 1
+                        except OSError:
+                            failed += 1
+                    continue
+
+                try:
+                    path = self._path_for_object_key(
+                        object_key,
+                        owner_id=UUID(payload["owner_id"]),
+                        lecture_id=UUID(payload["lecture_id"]),
+                    )
+                    if path.exists():
+                        if path.is_symlink():
+                            failed += 1
+                            continue
+                        try:
+                            self.delete_object(
+                                object_key,
+                                owner_id=UUID(payload["owner_id"]),
+                                lecture_id=UUID(payload["lecture_id"]),
+                            )
+                        except OSError:
+                            failed += 1
+                            continue
+                        deleted_files += 1
+                        deleted_in_manifest_batch += 1
+                    # else: file already deleted by earlier processing; skip silently
+                except (AudioStorageError, ValueError):
+                    failed += 1
+                    continue
+                try:
+                    manifest_path.unlink(missing_ok=True)
+                    deleted_manifests += 1
+                except OSError:
+                    failed += 1
+                    _LOGGER.debug(
+                        "manifest removal failed: %s",
+                        manifest_path,
+                        extra={"object_key": object_key},
+                    )
+            if deleted_in_manifest_batch > 0:
+                batches += 1
+            else:
+                # No deletions from this window; do not consume a batch slot.
+                # Leave manifests for the next iteration if they still exist.
+                if not manifests:
+                    break  # Manifest queue exhausted; move to direct_orphans
+                # Otherwise, re-queue remaining manifests for retry.
+                manifests = window + manifests
+                break  # Stop manifest processing; let direct_orphans use the batch
+
+        # Process direct orphan files in remaining batches.
+        # Only files that reach the physical deletion step consume batch capacity.
+        # Referenced files, files inside the grace period, and already-deleted
+        # files are skipped without counting against ``batch_size``, so the
+        # bounded batch budget is spent on eligible deletion work rather than on
+        # scanning. Failed deletion attempts do consume a batch slot so repeated
+        # failures cannot cause unbounded retries.
+        while batches < max_batches and direct_orphans:
+            deleted_in_batch = 0
+            while deleted_in_batch < batch_size and direct_orphans:
+                filepath, object_key = direct_orphans.pop(0)
+                # Skip files already deleted by earlier manifest processing.
+                if not filepath.exists():
+                    continue
+                try:
+                    recorded_at = datetime.fromtimestamp(
+                        os.path.getmtime(filepath), tz=timezone.utc
+                    )
+                except (OSError, ValueError):
+                    failed += 1
+                    continue
+                age = (now - recorded_at).total_seconds()
+                if age < grace_seconds:
+                    skipped_referenced += 1  # recent file; kept for future runs
+                    continue  # Within grace period; keep for future runs
+                try:
+                    referenced = is_referenced(object_key)
+                except AudioStorageError:
+                    # Database failure; propagate so the caller knows cleanup
+                    # did not complete. Files are preserved because no deletion
+                    # was attempted.
+                    raise
+                except OSError:
+                    # Database session was invalidated by a concurrent rollback or
+                    # connection error. Treat as a transient failure and retry later.
+                    failed += 1
+                    continue
+                if referenced:
+                    skipped_referenced += 1
+                    continue
+                try:
+                    if filepath.is_symlink():
+                        failed += 1
+                        continue
+                    key_parts = object_key.split("/")
+                    _owner_id = UUID(key_parts[1])
+                    _lecture_id = UUID(key_parts[3])
+                    self.delete_object(
+                        object_key,
+                        owner_id=_owner_id,
+                        lecture_id=_lecture_id,
+                    )
+                except (OSError, AudioStorageError, ValueError):
+                    failed += 1
+                    continue
+                deleted_files += 1
+                deleted_in_batch += 1
+            batches += 1
+            if deleted_in_batch == batch_size:
+                _work_remaining = True  # Deletion limit reached; more work may exist
+            if deleted_in_batch == 0 and not direct_orphans:
+                break  # No more eligible work remains
+            if not direct_orphans:
+                break  # Queue exhausted; all scanned files processed
+            # Batch budget exhausted but queue still has entries.
+            _work_remaining = True
+
+        if manifests or direct_orphans or _work_remaining:
+            limited = True
+        return AudioCleanupResult(
+            deleted_files=deleted_files,
+            deleted_manifests=deleted_manifests,
+            skipped_referenced=skipped_referenced,
+            failed=failed,
+            limited=limited,
+        )
+
+
+
+
 def get_audio_storage(settings: Settings) -> AudioStorage:
     return LocalAudioStorage(settings)
+
+
+def stage_object_deletions(
+    db: Session,
+    owner_id: UUID,
+    lecture_id: UUID,
+    storage: AudioStorage,
+) -> list[str]:
+    """Stage deletion intents for a lecture's audio file.
+
+    Returns the manifest IDs that were recorded. Callers must commit the
+    database deletion before calling ``finalize_deleted_objects``.
+    """
+    if not isinstance(storage, LocalAudioStorage):
+        return []
+
+    from app.models import Lecture
+
+    lecture = db.get(Lecture, lecture_id)
+    if lecture is None or lecture.audio_object_key is None:
+        return []
+
+    object_key = lecture.audio_object_key
+    return [storage.record_deletion_intent(
+        object_key,
+        owner_id=owner_id,
+        lecture_id=lecture_id,
+        reason="lecture_deleted",
+    )]
+
+
+def finalize_deleted_objects(storage: AudioStorage) -> AudioCleanupResult:
+    """Finalize staged deletions: delete files whose intents are mature.
+
+    Database deletions must be committed *before* calling this function.
+    """
+    if not isinstance(storage, LocalAudioStorage):
+        return AudioCleanupResult()
+
+    def _never_referenced(_: str) -> bool:
+        return False
+
+    return storage.cleanup_orphaned_files(
+        _never_referenced,
+        grace_seconds=0,
+        batch_size=storage.settings.storage_cleanup_batch_size
+        if hasattr(storage.settings, "storage_cleanup_batch_size")
+        else 200,
+        max_batches=storage.settings.storage_cleanup_max_batches
+        if hasattr(storage.settings, "storage_cleanup_max_batches")
+        else 10,
+    )
 
 
 def inspect_audio_media(
     path: Path,
     extension: str,
+    *,
+    timeout_seconds: float = 15.0,
 ) -> AudioMediaInspection:
     ffprobe = shutil.which("ffprobe")
     if ffprobe is None:
         raise AudioInspectionUnavailable
 
     try:
-        result = subprocess.run(
+        result = run_media_subprocess(
             [
                 ffprobe,
                 "-v",
@@ -485,12 +931,9 @@ def inspect_audio_media(
                 "json",
                 str(path),
             ],
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=15,
+            timeout_seconds=timeout_seconds,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except MediaSubprocessError:
         raise AudioInspectionUnavailable from None
 
     if result.returncode != 0:

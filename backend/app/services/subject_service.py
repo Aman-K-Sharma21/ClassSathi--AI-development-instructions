@@ -1,11 +1,16 @@
 from uuid import UUID
 
+import logging
+from uuid import UUID
+
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.models import Lecture, Subject
 from app.services.file_service import AudioStorage, AudioStorageError
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class SubjectNotFound(Exception):
@@ -147,17 +152,29 @@ def delete_subject(
         )
         for lecture_id, audio_key in audio_entries:
             try:
-                storage.delete_object(
+                storage.record_deletion_intent(
                     audio_key,
                     owner_id=user_id,
                     lecture_id=lecture_id,
+                    reason="subject_deleted",
                 )
             except AudioStorageError:
                 db.rollback()
                 raise SubjectStorageUnavailable from None
 
+
         db.delete(subject)
         db.commit()
+
+        # Finalize physical deletion after the database commit succeeds.
+        # If this fails, orphan recovery will retry on the next cleanup run.
+        try:
+            storage.finalize_deleted_objects()
+        except AudioStorageError as exc:
+            _LOGGER.warning(
+                "finalizing deleted objects failed; orphan recovery will retry: %s",
+                exc,
+            )
     except SubjectNotFound:
         raise
     except SubjectStorageUnavailable:

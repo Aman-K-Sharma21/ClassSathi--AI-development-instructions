@@ -36,7 +36,7 @@ def test_large_audio_is_chunked_in_private_storage_and_cleaned_up(
         output_paths.append(output)
         return SimpleNamespace(returncode=0)
 
-    def probe_duration(_path: Path) -> float:
+    def probe_duration(_path: Path, **_kwargs: object) -> float:
         del _path
         return 602.0
 

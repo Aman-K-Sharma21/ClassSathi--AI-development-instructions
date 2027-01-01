@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings, get_settings
 from app.core.dependencies import get_current_user
 from app.core.exceptions import APIError
+from app.core.rate_limit import enforce_rate_limit
 from app.database import get_db
 from app.models import User
 from app.schemas.note import (
@@ -30,7 +31,7 @@ from app.services.notes_service import (
     request_notes_regeneration,
 )
 
-router = APIRouter(tags=["Notes"])
+router = APIRouter(tags=["Notes"], dependencies=[Depends(enforce_rate_limit)])
 
 
 @router.get(

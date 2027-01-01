@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 import logging
 import signal
 from threading import Event
+import time
 from typing import TypeAlias
 from uuid import UUID
 
@@ -12,11 +13,14 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
+from app.core.readiness import verify_worker_dependencies
 from app.database import SessionLocal
 from app.models import Lecture, Note, Subject, Transcript
 from app.models.types import utc_now
 from app.services.ai_service import AIError, TextGenerationProvider, get_ai_provider
+from app.services.ai_usage_service import AiUsageService
 from app.services.file_service import AudioStorage, AudioStorageError, get_audio_storage
+from app.services.storage_cleanup import cleanup_orphaned_audio_files
 from app.services.notes_service import (
     NOTES_QUEUE_NO_DEFINITIONS_STAGE,
     NOTES_QUEUE_STAGE,
@@ -646,7 +650,7 @@ def _generate_notes_stage(
 ) -> bool:
     try:
         row = db.execute(
-            select(Lecture.title, Subject.user_id)
+            select(Lecture.title, Lecture.processing_attempt, Subject.user_id)
             .join(Subject, Lecture.subject_id == Subject.id)
             .where(
                 Lecture.id == lecture_id,
@@ -657,8 +661,7 @@ def _generate_notes_stage(
         if row is None:
             db.rollback()
             return False
-        lecture_title, owner_id = row
-        del owner_id
+        lecture_title, processing_attempt, owner_id = row
         transcript = db.scalar(
             select(Transcript).where(
                 Transcript.lecture_id == lecture_id,
@@ -709,6 +712,11 @@ def _generate_notes_stage(
                 settings=settings,
                 provider=selected_provider,
                 include_definitions=include_definitions,
+                usage_service=AiUsageService(db, settings),
+                user_id=owner_id,
+                idempotency_key=(
+                    f"{lecture_id}:{processing_version}:{processing_attempt}"
+                ),
             )
         )
     except AIError as exc:
@@ -722,11 +730,13 @@ def _generate_notes_stage(
             now=now,
             retry_after_seconds=exc.retry_after_seconds,
             expected_status="generating_notes",
+            diagnostic=getattr(exc, "diagnostic", None),
         )
         return True
-    except Exception:
+    except Exception as exc:
         _LOGGER.error(
-            "notes generation outcome could not be confirmed",
+            "notes generation outcome could not be confirmed: %s",
+            repr(exc),
             extra={"lecture_id": str(lecture_id)},
         )
         _record_failure(
@@ -798,6 +808,7 @@ def _record_failure(
     now: datetime,
     retry_after_seconds: float | None = None,
     expected_status: str = "transcribing",
+    diagnostic: str | None = None,
 ) -> None:
     should_retry = retryable
     try:
@@ -839,17 +850,57 @@ def _record_failure(
             db.rollback()
             return
         db.commit()
+        extra: dict[str, object] = {
+            "lecture_id": str(lecture_id),
+            "error_code": error_code,
+            "retry_scheduled": should_retry,
+        }
+        if diagnostic:
+            extra["diagnostic"] = diagnostic
+        log_message = "lecture processing attempt did not complete"
+        if diagnostic:
+            log_message = (
+                f"lecture processing attempt did not complete "
+                f"(diagnostic={diagnostic})"
+            )
         _LOGGER.warning(
-            "lecture processing attempt did not complete",
-            extra={
-                "lecture_id": str(lecture_id),
-                "error_code": error_code,
-                "retry_scheduled": should_retry,
-            },
+            log_message,
+            extra=extra,
         )
     except SQLAlchemyError:
         db.rollback()
         raise LecturePersistenceError from None
+
+
+def _run_storage_maintenance(
+    settings: Settings,
+    storage: AudioStorage,
+    *,
+    session_factory: SessionFactory,
+) -> None:
+    """Run one best-effort, bounded cleanup in a fresh closed session."""
+    try:
+        with session_factory() as db:
+            result = cleanup_orphaned_audio_files(
+                db,
+                settings,
+                storage=storage,
+            )
+    except Exception as error:
+        _LOGGER.warning(
+            "audio storage maintenance failed; retrying later",
+            extra={"error_type": type(error).__name__},
+        )
+        return
+    _LOGGER.info(
+        "audio storage maintenance completed",
+        extra={
+            "deleted_files": result.deleted_files,
+            "deleted_manifests": result.deleted_manifests,
+            "failed_items": result.failed,
+            "limited": result.limited,
+        },
+    )
 
 
 def run_worker(
@@ -860,11 +911,32 @@ def run_worker(
     storage: AudioStorage | None = None,
     provider: TranscriptionProvider | None = None,
     ai_provider: TextGenerationProvider | None = None,
+    verify_dependencies: bool = True,
 ) -> None:
     active_settings = settings or get_settings()
     shutdown_event = stop_event or Event()
+    if verify_dependencies:
+        try:
+            verify_worker_dependencies(active_settings)
+        except RuntimeError as exc:
+            _LOGGER.error(
+                "worker startup dependency check failed",
+                extra={"reason": str(exc)},
+            )
+            return
     active_storage = storage or get_audio_storage(active_settings)
+    cleanup_interval = active_settings.storage_cleanup_interval_seconds
+    next_maintenance_at: float | None = None
     while not shutdown_event.is_set():
+        if next_maintenance_at is None or time.monotonic() >= next_maintenance_at:
+            _run_storage_maintenance(
+                active_settings,
+                active_storage,
+                session_factory=session_factory,
+            )
+            next_maintenance_at = time.monotonic() + cleanup_interval
+            if shutdown_event.is_set():
+                break
         try:
             with session_factory() as db:
                 lecture_id = claim_queued_lecture(db, active_settings)
@@ -887,6 +959,14 @@ def run_worker(
 
 def main() -> None:
     settings = get_settings()
+    try:
+        verify_worker_dependencies(settings)
+    except RuntimeError as exc:
+        _LOGGER.error(
+            "worker startup dependency check failed",
+            extra={"reason": str(exc)},
+        )
+        return
     shutdown_event = Event()
 
     def request_shutdown(_signum: int, _frame: object) -> None:
@@ -895,7 +975,7 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, request_shutdown)
     signal.signal(signal.SIGTERM, request_shutdown)
-    run_worker(settings, stop_event=shutdown_event)
+    run_worker(settings, stop_event=shutdown_event, verify_dependencies=False)
 
 
 if __name__ == "__main__":

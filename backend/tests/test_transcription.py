@@ -20,6 +20,7 @@ from app.services.transcription import (
     transcribe_with_timeout,
     validate_transcription_result,
 )
+from app.services.groq_transcription import GroqTranscriptionProvider
 
 
 def _audio_metadata() -> TranscriptionAudioMetadata:
@@ -187,3 +188,39 @@ def test_empty_transcription_is_distinct_from_malformed_provider_output() -> Non
             provider_name="test-provider",
             audio_duration_seconds=10,
         )
+
+
+def test_groq_transcription_selection_requires_explicit_configuration() -> None:
+    settings = Settings(
+        _env_file=None,
+        transcription_provider="groq",
+        transcription_external_processing_enabled=True,
+        groq_enabled=True,
+        groq_free_tier_confirmed=True,
+        groq_daily_audio_seconds_budget=180,
+        groq_api_key=None,
+    )
+
+    with pytest.raises(
+        TranscriptionProviderNotConfigured,
+        match="GROQ_API_KEY",
+    ):
+        get_transcription_provider(settings)
+
+
+def test_explicit_groq_transcription_provider_is_selected_without_secrets() -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="test",
+        transcription_provider="groq",
+        transcription_external_processing_enabled=True,
+        groq_enabled=True,
+        groq_free_tier_confirmed=True,
+        groq_daily_audio_seconds_budget=180,
+        groq_api_key="runtime-test-key",
+    )
+
+    provider = get_transcription_provider(settings)
+
+    assert isinstance(provider, GroqTranscriptionProvider)
+    assert provider.provider_name == "groq"

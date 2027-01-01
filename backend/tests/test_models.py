@@ -91,6 +91,10 @@ def test_models_import_and_create_expected_tables(model_engine: Engine) -> None:
         "transcription_usage_buckets",
         "tutor_conversations",
         "tutor_messages",
+        "password_reset_tokens",
+        "rate_limit_buckets",
+        "ai_usage_reservations",
+        "ai_usage_buckets",
     }
 
 

@@ -76,48 +76,50 @@
 }
 
 /* Reset / Base */
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-}
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
 
-html,
-body,
-#root {
-  height: 100%;
-  margin: 0;
-}
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+  }
 
-body {
-  font-family: var(--font-sans);
-  font-size: var(--text-base);
-  line-height: 1.5;
-  color: var(--color-text);
-  background-color: var(--color-bg);
-  -webkit-font-smoothing: antialiased;
-}
+  body {
+    font-family: var(--font-sans);
+    font-size: var(--text-base);
+    line-height: 1.5;
+    color: var(--color-text);
+    background-color: var(--color-bg);
+    -webkit-font-smoothing: antialiased;
+  }
 
-a {
-  color: var(--color-primary);
-  text-decoration: none;
-}
+  a {
+    color: var(--color-primary);
+    text-decoration: none;
+  }
 
-a:hover {
-  text-decoration: underline;
-}
+  a:hover {
+    text-decoration: underline;
+  }
 
-button,
-input,
-select,
-textarea {
-  font-family: inherit;
-  font-size: inherit;
-}
+  button,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+    font-size: inherit;
+  }
 
-:focus-visible {
-  outline: 2px solid var(--color-primary);
-  outline-offset: 2px;
+  :focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+  }
 }
 
 .sr-only {
@@ -276,6 +278,16 @@ textarea {
   color: var(--color-text-muted);
 }
 
+.cs-section-description {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}
+
+.cs-section-header .cs-section-description {
+  margin-top: 0;
+}
+
 /* Input */
 .cs-field {
   display: flex;
@@ -336,6 +348,15 @@ textarea {
   justify-content: space-between;
   gap: var(--space-4);
   margin-bottom: var(--space-6);
+}
+
+.cs-page-header__eyebrow {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-text-muted);
 }
 
 .cs-page-header__title {
@@ -515,8 +536,8 @@ textarea {
 .cs-nav__link {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
+  justify-content: flex-start;
+  gap: 0.625rem;
   padding: 0.5625rem var(--space-3);
   border-radius: var(--radius-md);
   color: var(--color-text-secondary);
@@ -524,6 +545,12 @@ textarea {
   font-weight: 500;
   text-decoration: none;
   transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.cs-nav__icon {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
 }
 
 .cs-nav__link:hover {
@@ -588,6 +615,47 @@ textarea {
 
 .cs-topbar__menu-btn {
   display: none;
+}
+
+.cs-topbar__account {
+  position: relative;
+}
+
+.cs-account-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 50;
+  min-width: 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface);
+  box-shadow: var(--shadow-lg);
+}
+
+.cs-account-menu__item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.cs-account-menu__item:hover {
+  background-color: var(--color-surface-subtle);
+  text-decoration: none;
 }
 
 .cs-topbar__user {

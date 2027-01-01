@@ -14,6 +14,10 @@ from app.services.file_service import (
     AudioStorageError,
     StoredAudioFile,
 )
+from app.services.file_service import (
+    finalize_deleted_objects,
+    stage_object_deletions,
+)
 
 _ACTIVE_PROCESSING_STATUSES = {
     "queued",
@@ -233,19 +237,25 @@ def delete_lecture(
         if lecture is None:
             raise LectureNotFound
 
-        if lecture.audio_object_key is not None:
-            try:
-                storage.delete_object(
-                    lecture.audio_object_key,
-                    owner_id=user_id,
-                    lecture_id=lecture.id,
-                )
-            except AudioStorageError:
-                db.rollback()
-                raise LectureStorageUnavailable from None
+        # Stage deletion intents before the database commit.
+        try:
+            stage_object_deletions(db, user_id, lecture_id, storage)
+        except AudioStorageError:
+            db.rollback()
+            raise LectureStorageUnavailable from None
 
         db.delete(lecture)
         db.commit()
+
+        # Finalize physical deletion after the database commit succeeds.
+        # If this fails, orphan recovery will retry on the next cleanup run.
+        try:
+            finalize_deleted_objects(storage)
+        except AudioStorageError as exc:
+            _LOGGER.warning(
+                "finalizing deleted objects failed; orphan recovery will retry: %s",
+                exc,
+            )
     except (LectureNotFound, LectureStorageUnavailable):
         raise
     except SQLAlchemyError:
